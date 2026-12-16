@@ -17,11 +17,11 @@ interface ProfileViewProps {
   capsters: Capster[];
   onUpdateProfile: (params: {
     nama: string;
-    email?: string;
+    email: string;
     capsterFavoritId?: string;
     currentPassword?: string;
     newPassword?: string;
-  }) => ServiceResult<{ customer: Customer }>;
+  }) => Promise<ServiceResult<{ customer: Customer }>>;
   onDeleteAccount: () => ServiceResult<unknown>;
 }
 
@@ -47,8 +47,9 @@ export function ProfileView({
   } | null>(null);
 
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
 
@@ -69,29 +70,51 @@ export function ProfileView({
       }
     }
 
-    const res = onUpdateProfile({
-      nama,
-      email: email || undefined,
-      capsterFavoritId: capsterFavoritId || undefined,
-      currentPassword: newPassword ? currentPassword : undefined,
-      newPassword: newPassword || undefined,
-    });
-
-    if (!res.ok) {
+    if (
+      email.trim().toLowerCase() !==
+        (currentCustomer.email || '').trim().toLowerCase() &&
+      !currentPassword
+    ) {
       setFeedback({
         type: 'error',
-        text: res.message || 'Gagal menyimpan perubahan profil.',
+        text: 'Password saat ini wajib diisi untuk mengubah email.',
       });
       return;
     }
 
-    setCurrentPassword('');
-    setNewPassword('');
-    setConfirmNewPassword('');
-    setFeedback({
-      type: 'success',
-      text: 'Profil akun Anda berhasil diperbarui.',
-    });
+    setIsSaving(true);
+    try {
+      const res = await onUpdateProfile({
+        nama,
+        email,
+        capsterFavoritId: capsterFavoritId || undefined,
+        currentPassword:
+          email.trim().toLowerCase() !==
+            (currentCustomer.email || '').trim().toLowerCase() ||
+          newPassword
+            ? currentPassword
+            : undefined,
+        newPassword: newPassword || undefined,
+      });
+
+      if (!res.ok) {
+        setFeedback({
+          type: 'error',
+          text: res.message || 'Gagal menyimpan perubahan profil.',
+        });
+        return;
+      }
+
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setFeedback({
+        type: 'success',
+        text: 'Profil akun Anda berhasil diperbarui.',
+      });
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -182,16 +205,21 @@ export function ProfileView({
               htmlFor="prof-email"
               className="block text-sm font-medium text-stone-200 mb-1.5"
             >
-              Email <span className="text-zinc-400 font-normal">(opsional)</span>
+              Email Login <span className="text-rose-400">*</span>
             </label>
             <input
               id="prof-email"
               type="email"
+              required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="nama@email.com"
               className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm focus:outline-none focus:border-amber-400"
             />
+            <p className="text-[11px] text-zinc-500 mt-1">
+              Email ini digunakan untuk masuk ke akun.
+            </p>
           </div>
 
           <div>
@@ -237,7 +265,7 @@ export function ProfileView({
                 type="password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Isi jika ubah"
+                placeholder="Wajib saat ubah email/password"
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 text-sm focus:outline-none focus:border-amber-400"
               />
             </div>
@@ -278,10 +306,11 @@ export function ProfileView({
 
         <button
           type="submit"
+          disabled={isSaving}
           className="w-full min-h-[50px] px-5 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
         >
           <Save className="w-4 h-4" />
-          <span>Simpan Perubahan Profil</span>
+          <span>{isSaving ? 'Menyimpan...' : 'Simpan Perubahan Profil'}</span>
         </button>
       </form>
 

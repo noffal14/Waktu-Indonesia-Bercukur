@@ -4,6 +4,7 @@ import {
   reauthenticateWithCredential,
   signInWithEmailAndPassword,
   signOut,
+  updateEmail,
   updatePassword,
 } from 'firebase/auth';
 import {
@@ -350,7 +351,7 @@ function mapAuthErrorToIndonesian(err: unknown, context: 'login' | 'register' | 
       : '';
 
   if (code === 'auth/email-already-in-use') {
-    return 'Nomor sudah terdaftar, silakan masuk';
+    return 'Email sudah terdaftar, silakan masuk.';
   }
   if (
     code === 'auth/invalid-credential' ||
@@ -360,7 +361,7 @@ function mapAuthErrorToIndonesian(err: unknown, context: 'login' | 'register' | 
     if (context === 'password') {
       return 'Password saat ini tidak sesuai.';
     }
-    return 'Nomor WhatsApp atau password tidak sesuai.';
+    return 'Email atau password tidak sesuai.';
   }
   if (code === 'auth/too-many-requests') {
     return 'Terlalu banyak percobaan gagal. Coba lagi beberapa saat lagi.';
@@ -853,7 +854,7 @@ class BarberFirebaseService {
   public async registerCustomer(params: {
     nama: string;
     nomorWhatsApp: string;
-    email?: string;
+    email: string;
     password: string;
     capsterFavoritId?: string;
   }): Promise<ServiceResult<{ customer: Customer }>> {
@@ -890,11 +891,11 @@ class BarberFirebaseService {
     }
 
     const emailCheck = validateEmailOptional(params.email);
-    if (!emailCheck.valid) {
+    if (!emailCheck.valid || !emailCheck.cleaned) {
       return {
         ok: false,
         errorCode: 'VALIDATION_ERROR',
-        message: emailCheck.error,
+        message: emailCheck.error || 'Email wajib diisi.',
       };
     }
 
@@ -917,7 +918,7 @@ class BarberFirebaseService {
     try {
       const cred = await createUserWithEmailAndPassword(
         firebaseAuth,
-        waToSyntheticEmail(waCheck.normalized),
+        emailCheck.cleaned,
         params.password
       );
 
@@ -974,22 +975,9 @@ class BarberFirebaseService {
   }
 
   public async loginCustomer(
-    nomorWhatsApp: string,
+    email: string,
     password: string
   ): Promise<ServiceResult<{ customer: Customer }>> {
-    const trimmedInput = nomorWhatsApp.trim().toLowerCase();
-    if (
-      SYSTEM_CAPSTERS.some(
-        (c) => c.username.trim().toLowerCase() === trimmedInput
-      )
-    ) {
-      return {
-        ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Akun ini bukan akun pelanggan.',
-      };
-    }
-
     if (firebaseAuth.currentUser) {
       const existingToken = await firebaseAuth.currentUser
         .getIdTokenResult()
@@ -1003,12 +991,12 @@ class BarberFirebaseService {
       }
     }
 
-    const waCheck = validateIndonesianWhatsApp(nomorWhatsApp);
-    if (!waCheck.valid) {
+    const emailCheck = validateEmailOptional(email);
+    if (!emailCheck.valid || !emailCheck.cleaned) {
       return {
         ok: false,
         errorCode: 'VALIDATION_ERROR',
-        message: waCheck.error,
+        message: emailCheck.error || 'Email wajib diisi.',
       };
     }
     if (!password) {
@@ -1022,7 +1010,7 @@ class BarberFirebaseService {
     try {
       const cred = await signInWithEmailAndPassword(
         firebaseAuth,
-        waToSyntheticEmail(waCheck.normalized),
+        emailCheck.cleaned,
         password
       );
 
@@ -1038,22 +1026,17 @@ class BarberFirebaseService {
 
       const custRef = doc(firestoreDb, 'customers', cred.user.uid);
       const custSnap = await getDoc(custRef);
-
-      let customer: Customer;
-      if (custSnap.exists()) {
-        customer = custSnap.data() as Customer;
-      } else {
-        customer = {
-          id: cred.user.uid,
-          nama: 'Pelanggan',
-          nomorWhatsApp: waCheck.normalized,
-          capsterFavoritId: SYSTEM_CAPSTERS[0]?.id,
-          dibuatPada: Date.now(),
-          totalKunjungan: 0,
+      if (!custSnap.exists()) {
+        await signOut(firebaseAuth);
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          message:
+            'Data pelanggan tidak ditemukan. Silakan hubungi pengelola untuk bantuan.',
         };
-        await setDoc(custRef, customer);
       }
 
+      const customer = custSnap.data() as Customer;
       return { ok: true, data: { customer } };
     } catch (err) {
       return {
@@ -1098,14 +1081,16 @@ class BarberFirebaseService {
     }
 
     const emailCheck = validateEmailOptional(params.email);
-    if (!emailCheck.valid) {
+    if (!emailCheck.valid || !emailCheck.cleaned) {
       return {
         ok: false,
         errorCode: 'VALIDATION_ERROR',
-        message: emailCheck.error,
+        message: emailCheck.error || 'Email wajib diisi.',
       };
     }
 
+    const emailChanged =
+      emailCheck.cleaned !== user.email?.trim().toLowerCase();
     if (params.newPassword) {
       if (params.newPassword.length < 6) {
         return {
@@ -1114,11 +1099,15 @@ class BarberFirebaseService {
           message: 'Password baru minimal 6 karakter.',
         };
       }
+    }
+
+    if (emailChanged || params.newPassword) {
       if (!params.currentPassword) {
         return {
           ok: false,
           errorCode: 'VALIDATION_ERROR',
-          message: 'Password saat ini wajib diisi untuk mengganti password.',
+          message:
+            'Password saat ini wajib diisi untuk mengubah email atau password.',
         };
       }
       if (!user.email) {
@@ -1134,7 +1123,12 @@ class BarberFirebaseService {
           params.currentPassword
         );
         await reauthenticateWithCredential(user, credential);
-        await updatePassword(user, params.newPassword);
+        if (emailChanged) {
+          await updateEmail(user, emailCheck.cleaned);
+        }
+        if (params.newPassword) {
+          await updatePassword(user, params.newPassword);
+        }
       } catch (err) {
         return {
           ok: false,
@@ -1155,7 +1149,7 @@ class BarberFirebaseService {
     }
 
     const existing = snap.data() as Customer;
-    const nextEmail = emailCheck.cleaned ?? null;
+    const nextEmail = emailCheck.cleaned;
     const nextCapster = params.capsterFavoritId?.trim() || null;
 
     await updateDoc(custRef, {
@@ -1167,7 +1161,7 @@ class BarberFirebaseService {
     const updatedCustomer: Customer = {
       ...existing,
       nama: namaTrim,
-      email: nextEmail || undefined,
+      email: nextEmail,
       capsterFavoritId: nextCapster || undefined,
     };
 

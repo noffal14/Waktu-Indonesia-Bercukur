@@ -21,16 +21,16 @@ interface AuthViewProps {
   initialMode?: 'masuk' | 'daftar';
   embedded?: boolean;
   onLogin: (
-    nomorWhatsApp: string,
+    email: string,
     password: string
-  ) => ServiceResult<{ customer: Customer }>;
+  ) => Promise<ServiceResult<{ customer: Customer }>>;
   onRegister: (params: {
     nama: string;
     nomorWhatsApp: string;
-    email?: string;
+    email: string;
     password: string;
     capsterFavoritId?: string;
-  }) => ServiceResult<{ customer: Customer }>;
+  }) => Promise<ServiceResult<{ customer: Customer }>>;
   onAuthSuccess: () => void;
 }
 
@@ -46,7 +46,7 @@ export function AuthView({
   const [tab, setTab] = useState<'masuk' | 'daftar'>(initialMode);
 
   // Login form state
-  const [loginWa, setLoginWa] = useState('');
+  const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -64,37 +64,38 @@ export function AuthView({
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [regSubmitError, setRegSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
 
-    const trimmedInput = loginWa.trim().toLowerCase();
-    const isCapsterUsername = capsters.some(
-      (c) => c.username.trim().toLowerCase() === trimmedInput
-    );
-
-    if (!isCapsterUsername) {
-      const waCheck = validateIndonesianWhatsApp(loginWa);
-      if (!waCheck.valid) {
-        setLoginError(waCheck.error || 'Nomor WhatsApp tidak valid.');
-        return;
-      }
-      if (!loginPassword) {
-        setLoginError('Password wajib diisi.');
-        return;
-      }
-    }
-
-    const res = onLogin(loginWa, loginPassword);
-    if (!res.ok) {
-      setLoginError(res.message || 'Gagal masuk. Periksa kembali data Anda.');
+    const emailCheck = validateEmailOptional(loginEmail);
+    if (!emailCheck.valid || !emailCheck.cleaned) {
+      setLoginError(
+        emailCheck.error || 'Email wajib diisi dengan format yang valid.'
+      );
       return;
     }
-    onAuthSuccess();
+    if (!loginPassword) {
+      setLoginError('Password wajib diisi.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await onLogin(emailCheck.cleaned, loginPassword);
+      if (!res.ok) {
+        setLoginError(res.message || 'Gagal masuk. Periksa kembali data Anda.');
+        return;
+      }
+      onAuthSuccess();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegSubmitError(null);
     const errors: Record<string, string> = {};
@@ -111,8 +112,9 @@ export function AuthView({
     }
 
     const emailCheck = validateEmailOptional(regEmail);
-    if (!emailCheck.valid) {
-      errors.email = emailCheck.error || 'Format email tidak valid.';
+    if (!emailCheck.valid || !emailCheck.cleaned) {
+      errors.email =
+        emailCheck.error || 'Email wajib diisi dengan format yang valid.';
     }
 
     if (regPassword.length < 6) {
@@ -129,26 +131,30 @@ export function AuthView({
     }
 
     setFieldErrors(errors);
-    if (Object.keys(errors).length > 0) {
+    if (Object.keys(errors).length > 0 || !emailCheck.cleaned) {
       return;
     }
 
-    const res = onRegister({
-      nama: regNama,
-      nomorWhatsApp: regWa,
-      email: regEmail || undefined,
-      password: regPassword,
-      capsterFavoritId: regCapsterId || capsters[0]?.id,
-    });
+    setIsSubmitting(true);
+    try {
+      const res = await onRegister({
+        nama: regNama,
+        nomorWhatsApp: regWa,
+        email: emailCheck.cleaned,
+        password: regPassword,
+        capsterFavoritId: regCapsterId || capsters[0]?.id,
+      });
 
-    if (!res.ok) {
-      setRegSubmitError(
-        res.message || 'Pendaftaran gagal. Silakan periksa data Anda.'
-      );
-      return;
+      if (!res.ok) {
+        setRegSubmitError(
+          res.message || 'Pendaftaran gagal. Silakan periksa data Anda.'
+        );
+        return;
+      }
+      onAuthSuccess();
+    } finally {
+      setIsSubmitting(false);
     }
-
-    onAuthSuccess();
   };
 
   const formContent = (
@@ -214,19 +220,19 @@ export function AuthView({
 
           <div>
             <label
-              htmlFor="login-wa"
+              htmlFor="login-email"
               className="block text-sm font-medium text-stone-200 mb-1.5"
             >
-              Nomor WhatsApp
+              Email
             </label>
             <input
-              id="login-wa"
-              type="tel"
-              autoComplete="tel"
+              id="login-email"
+              type="email"
+              autoComplete="email"
               required
-              value={loginWa}
-              onChange={(e) => setLoginWa(e.target.value)}
-              placeholder="Contoh: 081234567890 atau 62812..."
+              value={loginEmail}
+              onChange={(e) => setLoginEmail(e.target.value)}
+              placeholder="nama@email.com"
               className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm font-mono focus:outline-none focus:border-amber-400"
             />
           </div>
@@ -270,10 +276,11 @@ export function AuthView({
 
           <button
             type="submit"
+            disabled={isSubmitting}
             className="w-full min-h-[52px] px-5 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-base flex items-center justify-center gap-2 transition-colors"
           >
             <LogIn className="w-4 h-4" />
-            <span>Masuk</span>
+            <span>{isSubmitting ? 'Memproses...' : 'Masuk'}</span>
           </button>
 
           <p className="text-xs sm:text-sm text-center text-zinc-400 pt-1">
@@ -310,7 +317,7 @@ export function AuthView({
                 <button
                   type="button"
                   onClick={() => {
-                    setLoginWa(regWa);
+                    setLoginEmail(regEmail);
                     setTab('masuk');
                   }}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-amber-300 hover:text-amber-200 self-start"
@@ -364,7 +371,7 @@ export function AuthView({
               className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm font-mono focus:outline-none focus:border-amber-400"
             />
             <p className="text-[11px] text-zinc-500 mt-1">
-              Otomatis dinormalisasi ke format 628xx dan menjadi identitas akun.
+              Digunakan untuk booking dan informasi antrean.
             </p>
             {fieldErrors.wa && (
               <p className="text-xs text-rose-400 mt-1">{fieldErrors.wa}</p>
@@ -376,11 +383,13 @@ export function AuthView({
               htmlFor="reg-email"
               className="block text-sm font-medium text-stone-200 mb-1.5"
             >
-              Email <span className="text-zinc-400 font-normal">(opsional)</span>
+              Email <span className="text-rose-400">*</span>
             </label>
             <input
               id="reg-email"
               type="email"
+              required
+              autoComplete="email"
               value={regEmail}
               onChange={(e) => {
                 setRegEmail(e.target.value);
@@ -528,10 +537,11 @@ export function AuthView({
 
           <button
             type="submit"
+            disabled={isSubmitting}
             className="w-full min-h-[52px] px-5 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-base flex items-center justify-center gap-2 transition-colors"
           >
             <UserPlus className="w-4 h-4" />
-            <span>Daftar &amp; Masuk Sekarang</span>
+            <span>{isSubmitting ? 'Memproses...' : 'Daftar &amp; Masuk Sekarang'}</span>
           </button>
 
           <p className="text-xs sm:text-sm text-center text-zinc-400 pt-1">

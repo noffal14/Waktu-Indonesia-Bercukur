@@ -516,7 +516,7 @@ export function useBarberStore() {
     async (params: {
       nama: string;
       nomorWhatsApp: string;
-      email?: string;
+      email: string;
       password: string;
       capsterFavoritId?: string;
     }) => {
@@ -534,8 +534,8 @@ export function useBarberStore() {
   );
 
   const loginCustomer = useCallback(
-    async (nomorWhatsApp: string, password: string) => {
-      const res = await barberService.loginCustomer(nomorWhatsApp, password);
+    async (email: string, password: string) => {
+      const res = await barberService.loginCustomer(email, password);
       if (res.ok && res.data) {
         setAuthUid(res.data.customer.id);
         setSessionRole('pelanggan');
