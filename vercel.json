@@ -1,0 +1,16 @@
+{
+  "crons": [
+    {
+      "path": "/api/cron/daily-reset",
+      "schedule": "0 5 * * *"
+    },
+    {
+      "path": "/api/cron/daily-reset?slot=weekend",
+      "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/maintenance",
+      "schedule": "0 15 * * *"
+    }
+  ]
+}

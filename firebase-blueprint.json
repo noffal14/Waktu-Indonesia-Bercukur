@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "OperationalConfig": {
+      "title": "OperationalConfig",
+      "description": "Konfigurasi jam operasional dan kuota harian default barbershop.",
+      "type": "object",
+      "properties": {
+        "kuotaHarianDefault": { "type": "number" },
+        "weekdayBuka": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "weekdayTutup": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "weekendBuka": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "weekendTutup": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": [
+        "kuotaHarianDefault",
+        "weekdayBuka",
+        "weekdayTutup",
+        "weekendBuka",
+        "weekendTutup",
+        "updatedAt"
+      ]
+    },
+    "QueueSession": {
+      "title": "QueueSession",
+      "description": "Sesi antrean walk-in harian berbasis tanggal operasional WIB.",
+      "type": "object",
+      "properties": {
+        "sessionKey": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "kuotaMaksimal": { "type": "number" },
+        "kuotaTerpakai": { "type": "number" },
+        "counter": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": [
+        "sessionKey",
+        "kuotaMaksimal",
+        "kuotaTerpakai",
+        "counter",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QueuePublic": {
+      "title": "QueuePublic",
+      "description": "Status antrean walk-in publik tanpa data pribadi atau nomor WhatsApp.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "nomorAntrean": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "tanggal": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "kunciHariOperasional": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "namaSamaran": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": {
+          "type": "string",
+          "enum": ["Waiting", "In-Service", "Selesai", "Canceled", "Kedaluwarsa"]
+        },
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "layananRingkas": { "type": "string", "maxLength": 200 },
+        "waktuAmbil": { "type": "number" },
+        "waktuMulai": { "type": "number" },
+        "waktuSelesai": { "type": "number" },
+        "durasiAktual": { "type": "number" }
+      },
+      "required": [
+        "id",
+        "nomorAntrean",
+        "tanggal",
+        "kunciHariOperasional",
+        "namaSamaran",
+        "status",
+        "waktuAmbil"
+      ]
+    },
+    "QueuePrivate": {
+      "title": "QueuePrivate",
+      "description": "Data privat antrean walk-in (hanya pemilik dan capster).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "nomorAntrean": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "tanggal": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "kunciHariOperasional": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "namaPelanggan": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nomorWhatsApp": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "status": {
+          "type": "string",
+          "enum": ["Waiting", "In-Service", "Selesai", "Canceled", "Kedaluwarsa"]
+        },
+        "waktuAmbil": { "type": "number" },
+        "waktuMulai": { "type": "number" },
+        "waktuSelesai": { "type": "number" },
+        "durasiAktual": { "type": "number" },
+        "sheetSyncStatus": { "type": "string", "enum": ["pending", "synced", "failed"] },
+        "sheetRowRef": { "type": "string", "maxLength": 120 },
+        "sheetSyncError": { "type": "string", "maxLength": 500 }
+      },
+      "required": [
+        "id",
+        "nomorAntrean",
+        "tanggal",
+        "kunciHariOperasional",
+        "customerId",
+        "namaPelanggan",
+        "nomorWhatsApp",
+        "status",
+        "waktuAmbil"
+      ]
+    },
+    "BookingPublic": {
+      "title": "BookingPublic",
+      "description": "Status slot booking publik tanpa data pribadi pelanggan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "tanggal": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "jamSlot": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "slotTercakup": { "type": "array" },
+        "status": {
+          "type": "string",
+          "enum": ["Booked", "In-Service", "Selesai", "Canceled"]
+        },
+        "durasiTotalMenit": { "type": "number" },
+        "waktuDibuat": { "type": "number" },
+        "waktuMulai": { "type": "number" },
+        "waktuSelesai": { "type": "number" },
+        "durasiAktual": { "type": "number" }
+      },
+      "required": ["id", "capsterId", "tanggal", "jamSlot", "status", "waktuDibuat"]
+    },
+    "BookingPrivate": {
+      "title": "BookingPrivate",
+      "description": "Data privat booking beserta rincian layanan, harga, dan status sinkronisasi Google Sheets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "kodeTiket": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nama": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nomorWhatsApp": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "tanggal": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "jamSlot": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "slotTercakup": { "type": "array" },
+        "status": {
+          "type": "string",
+          "enum": ["Booked", "In-Service", "Selesai", "Canceled"]
+        },
+        "alasanBatal": { "type": "string", "maxLength": 40 },
+        "catatanBatal": { "type": "string", "maxLength": 300 },
+        "waktuDibuat": { "type": "number" },
+        "waktuMulai": { "type": "number" },
+        "waktuSelesai": { "type": "number" },
+        "durasiAktual": { "type": "number" },
+        "layananDipilih": { "type": "array" },
+        "durasiTotalMenit": { "type": "number" },
+        "subtotalHarga": { "type": "number" },
+        "potonganMin": { "type": "number" },
+        "potonganMax": { "type": "number" },
+        "totalEstimasiMin": { "type": "number" },
+        "totalEstimasiMax": { "type": "number" },
+        "promoJudul": { "type": "array" },
+        "hargaFinal": { "type": "number" },
+        "diskonFinalPersen": { "type": "number" },
+        "sheetSyncStatus": { "type": "string", "enum": ["pending", "synced", "failed"] },
+        "sheetRowRef": { "type": "string", "maxLength": 120 },
+        "sheetSyncError": { "type": "string", "maxLength": 500 }
+      },
+      "required": [
+        "id",
+        "kodeTiket",
+        "customerId",
+        "nama",
+        "nomorWhatsApp",
+        "capsterId",
+        "tanggal",
+        "jamSlot",
+        "status",
+        "waktuDibuat"
+      ]
+    },
+    "CapsterSchedule": {
+      "title": "CapsterSchedule",
+      "description": "Pengaturan jadwal manual dan hari libur capster per tanggal.",
+      "type": "object",
+      "properties": {
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "tanggal": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "jamKerja": { "type": "object" },
+        "isLibur": { "type": "boolean" },
+        "alasanLibur": { "type": "string", "maxLength": 200 },
+        "manualSlots": { "type": "object" }
+      },
+      "required": ["capsterId", "tanggal", "jamKerja", "isLibur", "manualSlots"]
+    },
+    "PromoItem": {
+      "title": "PromoItem",
+      "description": "Promo layanan yang dikelola capster.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "judul": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "deskripsi": { "type": "string", "maxLength": 500 },
+        "layananId": { "type": "array" },
+        "diskonMin": { "type": "number" },
+        "diskonMax": { "type": "number" },
+        "aktif": { "type": "boolean" },
+        "berlakuDari": { "type": "string", "maxLength": 10 },
+        "berlakuSampai": { "type": "string", "maxLength": 10 },
+        "diperbaruiOleh": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "diperbaruiPada": { "type": "number" }
+      },
+      "required": [
+        "id",
+        "judul",
+        "deskripsi",
+        "layananId",
+        "diskonMin",
+        "diskonMax",
+        "aktif",
+        "diperbaruiOleh",
+        "diperbaruiPada"
+      ]
+    },
+    "CapsterProfileDoc": {
+      "title": "CapsterProfileDoc",
+      "description": "Profil publik & kontak resmi capster Hasan.",
+      "type": "object",
+      "properties": {
+        "capsterId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "nama": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "gelar": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "pengalaman": { "type": "string", "minLength": 5, "maxLength": 400 },
+        "nomorWhatsApp": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "instagramCapster": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "instagramBarbershop": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "diperbaruiPada": { "type": "number" }
+      },
+      "required": [
+        "capsterId",
+        "nama",
+        "gelar",
+        "pengalaman",
+        "nomorWhatsApp",
+        "instagramCapster",
+        "instagramBarbershop",
+        "diperbaruiPada"
+      ]
+    },
+    "CustomerAccount": {
+      "title": "CustomerAccount",
+      "description": "Profil privat akun pelanggan terautentikasi.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nama": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "nomorWhatsApp": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "email": { "type": "string", "maxLength": 160 },
+        "capsterFavoritId": { "type": "string", "maxLength": 64 },
+        "dibuatPada": { "type": "number" },
+        "totalKunjungan": { "type": "number" }
+      },
+      "required": ["id", "nama", "nomorWhatsApp", "dibuatPada"]
+    },
+    "CapsterSession": {
+      "title": "CapsterSession",
+      "description": "Sesi aktif tunggal capster (server-only).",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "deviceInfo": { "type": "string", "maxLength": 250 },
+        "loginAt": { "type": "number" },
+        "lastSeen": { "type": "number" }
+      },
+      "required": ["sessionId", "deviceInfo", "loginAt", "lastSeen"]
+    }
+  },
+  "firestore": {
+    "/config/operational": {
+      "schema": { "$ref": "#/entities/OperationalConfig" },
+      "description": "Konfigurasi jam operasional & kuota harian."
+    },
+    "/queueSessions/{sessionKey}": {
+      "schema": { "$ref": "#/entities/QueueSession" },
+      "description": "Counter dan kuota walk-in per hari operasional WIB."
+    },
+    "/queuePublic/{queueId}": {
+      "schema": { "$ref": "#/entities/QueuePublic" },
+      "description": "Antrean walk-in publik tanpa data sensitif."
+    },
+    "/queuePrivate/{queueId}": {
+      "schema": { "$ref": "#/entities/QueuePrivate" },
+      "description": "Data privat antrean walk-in milik pelanggan/capster."
+    },
+    "/bookingsPublic/{bookingId}": {
+      "schema": { "$ref": "#/entities/BookingPublic" },
+      "description": "Status slot booking publik tanpa data sensitif."
+    },
+    "/bookingsPrivate/{bookingId}": {
+      "schema": { "$ref": "#/entities/BookingPrivate" },
+      "description": "Detail booking privat milik pelanggan/capster."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/CapsterSchedule" },
+      "description": "Jadwal manual dan hari libur capster."
+    },
+    "/promos/{promoId}": {
+      "schema": { "$ref": "#/entities/PromoItem" },
+      "description": "Daftar promo layanan."
+    },
+    "/capsterProfile/{capsterId}": {
+      "schema": { "$ref": "#/entities/CapsterProfileDoc" },
+      "description": "Profil publik dan kontak capster."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerAccount" },
+      "description": "Data akun privat pelanggan."
+    },
+    "/capsterSessions/{capsterId}": {
+      "schema": { "$ref": "#/entities/CapsterSession" },
+      "description": "Sesi aktif tunggal capster (akses khusus server)."
+    }
+  }
+}

@@ -1,33 +1,52 @@
 import {
+  createUserWithEmailAndPassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  onSnapshotsInSync,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
   addDaysWib,
   DEFAULT_DURATION_MINUTES,
   formatDateIndoWib,
   formatShortDateIndoWib,
   generateHourSlots,
   getOperationalHoursForDate,
-  getOperationalSessionKey,
-  getShopOperationalStatus,
-  getWibParts,
-  LATE_TOLERANCE_MINUTES,
   parseWibEpochMs,
-  RESCHEDULE_MIN_LEAD_MINUTES,
   WALKIN_DAILY_QUOTA,
+  getWibParts,
 } from './barbershop-config';
 import {
-  calculateServicesPricing,
-  findServiceItemById,
+  CapsterProfile,
+  getInitialCapsterProfile,
+} from './capster-profile';
+import {
+  firebaseAuth,
+  firestoreDb,
+  handleFirestoreError,
+  OperationType,
+} from './firebase-client';
+import {
   getInitialSystemPromos,
   isPromoActiveNow,
 } from './services-catalog';
 import {
-  CapsterProfile,
-  getInitialCapsterProfile,
-  normalizeWaToLocal08,
-  validateInstagramHandle,
-} from './capster-profile';
-import {
   BarberDatabaseState,
   Capster,
+  CapsterSheetResponse,
   ComputedSlotInfo,
   Customer,
   DataAntreanWalkin,
@@ -35,7 +54,7 @@ import {
   DataJadwalSlotCapster,
   DataKuotaAntrean,
   InServiceDetail,
-  ManualSlotEntry,
+  OperationalConfigDoc,
   Promo,
   QueueEstimationSummary,
   SelectedServiceInput,
@@ -44,51 +63,24 @@ import {
   SlotStatus,
 } from './types';
 
-export const STORAGE_VERSION = 6;
-const STORAGE_KEY = 'wib_barbershop_state_v6';
-const V5_STORAGE_KEY = 'wib_barbershop_state_v5';
-const V4_STORAGE_KEY = 'wib_barbershop_state_v4';
-const LEGACY_STORAGE_KEYS = [
+const CAPSTER_SESSION_STORAGE_KEY = 'wib_capster_session_id';
+const CAPSTER_NOTICE_STORAGE_KEY = 'wib_capster_session_notice';
+
+const LEGACY_LOCALSTORAGE_KEYS = [
   'wib_barbershop_state_v1',
   'wib_barbershop_state_v2',
   'wib_barbershop_state_v3',
+  'wib_barbershop_state_v4',
+  'wib_barbershop_state_v5',
+  'wib_barbershop_state_v6',
+  'wib_session_role',
+  'wib_customer_session_id',
+  'wib_capster_session_id',
   'wib_customer_walkin_id',
   'wib_customer_booking_code',
 ];
 
-const SESSION_ROLE_KEY = 'wib_session_role';
-const CUSTOMER_SESSION_ID_KEY = 'wib_customer_session_id';
-const CAPSTER_SESSION_ID_KEY = 'wib_capster_session_id';
-
-/**
- * CATATAN KEAMANAN PRODUKSI:
- * Aplikasi ini menggunakan penyimpanan browser (localStorage) tanpa backend.
- * Password (termasuk akun sistem capster dan akun pelanggan) disimpan dalam bentuk
- * hash sederhana, bukan teks polos. Untuk lingkungan produksi, WAJIB gunakan
- * backend server atau Firebase Auth dengan hashing kriptografis server-side
- * (bcrypt/argon2) dan manajemen sesi terverifikasi server.
- */
-export function hashPasswordDemo(password: string): string {
-  const salted = `wib_barber_salt_2026::${password}`;
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < salted.length; i++) {
-    const ch = salted.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= ch + (i + 1) * 31;
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  const part1 = (h1 >>> 0).toString(16).padStart(8, '0');
-  const part2 = (h2 >>> 0).toString(16).padStart(8, '0');
-  return `wib_h1_${part1}${part2}`;
-}
-
-// Konfigurasi sistem awal: satu akun capster untuk Hasan (di-seed otomatis meski localStorage kosong).
-// Password awal capster: "hasan123" (disimpan dalam bentuk hash, segera ganti lewat menu Profil Capster).
-// Catatan produksi: manajemen kredensial capster & sesi WAJIB memakai backend / Firebase Auth.
-const LEGACY_INITIAL_CAPSTER_HASH = hashPasswordDemo('wibhasan123');
-const SYSTEM_CAPSTERS: Capster[] = [
+export const SYSTEM_CAPSTERS: Capster[] = [
   {
     id: 'hasan',
     nama: 'Hasan',
@@ -96,45 +88,91 @@ const SYSTEM_CAPSTERS: Capster[] = [
     spesialisasi: 'Classic Taper, Pompadour & Rapikan Jenggot',
     pengalaman: '2 tahun pengalaman menjadi capster di Waktu Indonesia Bercukur',
     username: 'hasan',
-    passwordHash: hashPasswordDemo('hasan123'),
     fotoKey: 'hasan',
   },
 ];
 
-function mergeSystemCapsters(
-  persistedCapsters: Capster[] | undefined,
-  profile: CapsterProfile
-): Capster[] {
-  const list = Array.isArray(persistedCapsters) ? persistedCapsters : [];
-  return SYSTEM_CAPSTERS.map((sysCapster) => {
-    const existing = list.find(
-      (item) =>
-        item.id === sysCapster.id ||
-        item.username.trim().toLowerCase() ===
-          sysCapster.username.trim().toLowerCase()
-    );
-    const resolvedHash =
-      existing?.passwordHash &&
-      existing.passwordHash !== LEGACY_INITIAL_CAPSTER_HASH
-        ? existing.passwordHash
-        : sysCapster.passwordHash;
+export function waToSyntheticEmail(wa628: string): string {
+  return `${wa628}@pelanggan.waktu-indonesia.app`;
+}
 
-    const base: Capster = {
-      ...sysCapster,
-      username: sysCapster.username.trim().toLowerCase(),
-      passwordHash: resolvedHash,
-    };
+export function capsterUsernameToEmail(username: string): string {
+  return `${username.trim().toLowerCase()}@capster.waktu-indonesia.app`;
+}
 
-    if (base.id === profile.capsterId) {
-      return {
-        ...base,
-        nama: profile.nama || base.nama,
-        gelar: profile.gelar || base.gelar,
-        pengalaman: profile.pengalaman || base.pengalaman,
-      };
+export function clearLegacyBrowserStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    for (const key of LEGACY_LOCALSTORAGE_KEYS) {
+      if (window.localStorage.getItem(key) !== null) {
+        window.localStorage.removeItem(key);
+      }
     }
-    return base;
-  });
+  } catch {
+    // Abaikan jika akses storage dibatasi
+  }
+}
+
+export function getExistingCapsterSessionId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(CAPSTER_SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getOrCreateCapsterSessionId(): string {
+  const fallback = `cs-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const existing = window.sessionStorage.getItem(CAPSTER_SESSION_STORAGE_KEY);
+    if (existing) return existing;
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : fallback;
+    window.sessionStorage.setItem(CAPSTER_SESSION_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return fallback;
+  }
+}
+
+export function clearCapsterSessionId(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(CAPSTER_SESSION_STORAGE_KEY);
+  } catch {
+    // Abaikan
+  }
+}
+
+export function setCapsterSessionNoticeStorage(message: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(CAPSTER_NOTICE_STORAGE_KEY, message);
+  } catch {
+    // Abaikan
+  }
+}
+
+export function getCapsterSessionNoticeStorage(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage.getItem(CAPSTER_NOTICE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function clearCapsterSessionNoticeStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(CAPSTER_NOTICE_STORAGE_KEY);
+  } catch {
+    // Abaikan
+  }
 }
 
 export function normalizeWhatsAppTo628(phone: string): string {
@@ -152,6 +190,7 @@ export function normalizeWhatsAppTo628(phone: string): string {
 }
 
 export function formatWhatsAppDisplay(wa628: string): string {
+  if (!wa628) return '-';
   if (wa628.startsWith('62')) {
     return '0' + wa628.slice(2);
   }
@@ -229,11 +268,25 @@ export function parseSlotEpochMs(tanggal: string, jamSlot: string): number {
   return parseWibEpochMs(tanggal, jamSlot);
 }
 
+export function mergeSystemCapsters(profile: CapsterProfile): Capster[] {
+  return SYSTEM_CAPSTERS.map((base) => {
+    if (base.id === profile.capsterId) {
+      return {
+        ...base,
+        nama: profile.nama || base.nama,
+        gelar: profile.gelar || base.gelar,
+        pengalaman: profile.pengalaman || base.pengalaman,
+      };
+    }
+    return base;
+  });
+}
+
 export function createInitialSystemState(): BarberDatabaseState {
   const initialProfile = getInitialCapsterProfile();
   return {
-    version: STORAGE_VERSION,
-    capsters: mergeSystemCapsters(undefined, initialProfile),
+    version: 7,
+    capsters: mergeSystemCapsters(initialProfile),
     capsterProfile: initialProfile,
     customers: [],
     walkinQueue: [],
@@ -245,262 +298,579 @@ export function createInitialSystemState(): BarberDatabaseState {
   };
 }
 
-function migratePromosToV5(existingPromos?: Promo[]): Promo[] {
-  const systemDefaults = getInitialSystemPromos();
-  const potSajaDefault = systemDefaults[0];
-  if (!Array.isArray(existingPromos) || existingPromos.length === 0) {
-    return systemDefaults;
-  }
-  const hasPotongSaja = existingPromos.some((p) => p.id === 'promo-potong-saja');
-  const upgraded = existingPromos.map((p) =>
-    p.id === 'promo-potong-saja'
-      ? {
-          ...p,
-          diskonMin: potSajaDefault.diskonMin,
-          diskonMax: potSajaDefault.diskonMax,
-          deskripsi: potSajaDefault.deskripsi,
-          layananId:
-            Array.isArray(p.layananId) && p.layananId.length > 0
-              ? p.layananId
-              : potSajaDefault.layananId,
-          diperbaruiPada: Date.now(),
-        }
-      : p
-  );
-  return hasPotongSaja ? upgraded : [potSajaDefault, ...upgraded];
+export interface PublicRealtimeData {
+  operationalConfig?: OperationalConfigDoc;
+  quotas: Record<string, DataKuotaAntrean>;
+  publicWalkins: DataAntreanWalkin[];
+  publicBookings: DataBooking[];
+  schedules: Record<string, DataJadwalSlotCapster>;
+  promos: Promo[];
+  capsterProfile: CapsterProfile;
 }
 
-class BarberLocalStorageService {
-  private clearLegacyDataIfNeeded(): void {
-    if (typeof window === 'undefined') return;
-    for (const key of LEGACY_STORAGE_KEYS) {
-      if (window.localStorage.getItem(key) !== null) {
-        window.localStorage.removeItem(key);
-      }
-    }
+export interface PrivateRealtimeData {
+  customers: Customer[];
+  privateWalkins: DataAntreanWalkin[];
+  privateBookings: DataBooking[];
+}
+
+export interface PublicQueueDocRaw {
+  id: string;
+  nomorAntrean: string;
+  tanggal: string;
+  kunciHariOperasional?: string;
+  namaSamaran?: string;
+  status: DataAntreanWalkin['status'];
+  capsterId?: string;
+  waktuAmbil: number;
+  waktuMulai?: number;
+  waktuSelesai?: number;
+  durasiAktual?: number;
+  layananRingkas?: string;
+}
+
+export interface PublicBookingDocRaw {
+  id: string;
+  capsterId: string;
+  tanggal: string;
+  jamSlot: string;
+  slotTercakup?: string[];
+  status: DataBooking['status'];
+  durasiTotalMenit?: number;
+  waktuDibuat: number;
+  waktuMulai?: number;
+  waktuSelesai?: number;
+  durasiAktual?: number;
+}
+
+function mapAuthErrorToIndonesian(err: unknown, context: 'login' | 'register' | 'password'): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+
+  if (code === 'auth/email-already-in-use') {
+    return 'Nomor sudah terdaftar, silakan masuk';
   }
-
-  private readRaw(): BarberDatabaseState {
-    if (typeof window === 'undefined') {
-      return createInitialSystemState();
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    if (context === 'password') {
+      return 'Password saat ini tidak sesuai.';
     }
-    this.clearLegacyDataIfNeeded();
-    try {
-      const rawCurrent = window.localStorage.getItem(STORAGE_KEY);
-      if (!rawCurrent) {
-        // Migrasi non-destruktif dari v5 atau v4 ke v6 tanpa menghapus pelanggan, antrean, booking, kuota, jadwal, atau sesi
-        for (const oldKey of [V5_STORAGE_KEY, V4_STORAGE_KEY]) {
-          const rawOld = window.localStorage.getItem(oldKey);
-          if (!rawOld) continue;
-          try {
-            const parsedOld = JSON.parse(rawOld) as Partial<BarberDatabaseState>;
-            if (parsedOld && (parsedOld.version === 5 || parsedOld.version === 4)) {
-              const profile: CapsterProfile = {
-                ...getInitialCapsterProfile(),
-                ...(parsedOld.capsterProfile || {}),
-              };
-              const migrated: BarberDatabaseState = {
-                version: STORAGE_VERSION,
-                capsters: mergeSystemCapsters(parsedOld.capsters, profile),
-                capsterProfile: profile,
-                customers: Array.isArray(parsedOld.customers)
-                  ? parsedOld.customers
-                  : [],
-                walkinQueue: Array.isArray(parsedOld.walkinQueue)
-                  ? parsedOld.walkinQueue
-                  : [],
-                quotas: parsedOld.quotas || {},
-                schedules: parsedOld.schedules || {},
-                bookings: Array.isArray(parsedOld.bookings)
-                  ? parsedOld.bookings
-                  : [],
-                promos: migratePromosToV5(parsedOld.promos),
-                lastUpdatedAt: Date.now(),
-              };
-              window.localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
-              window.localStorage.removeItem(oldKey);
-              return migrated;
-            }
-          } catch {
-            // Lanjut cek versi sebelumnya jika korup
-          }
-        }
-        const fresh = createInitialSystemState();
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-        return fresh;
-      }
-
-      const parsed = JSON.parse(rawCurrent) as BarberDatabaseState;
-      if (!parsed || parsed.version !== STORAGE_VERSION) {
-        const fresh = createInitialSystemState();
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-        window.localStorage.removeItem(SESSION_ROLE_KEY);
-        window.localStorage.removeItem(CUSTOMER_SESSION_ID_KEY);
-        window.localStorage.removeItem(CAPSTER_SESSION_ID_KEY);
-        return fresh;
-      }
-
-      const profile: CapsterProfile = {
-        ...getInitialCapsterProfile(),
-        ...(parsed.capsterProfile || {}),
-      };
-
-      // Pastikan akun sistem capster (Hasan) selalu ada & mempertahankan password hash terbaru
-      return {
-        ...parsed,
-        capsterProfile: profile,
-        capsters: mergeSystemCapsters(parsed.capsters, profile),
-        customers: Array.isArray(parsed.customers) ? parsed.customers : [],
-        walkinQueue: Array.isArray(parsed.walkinQueue)
-          ? parsed.walkinQueue
-          : [],
-        bookings: Array.isArray(parsed.bookings) ? parsed.bookings : [],
-        promos: Array.isArray(parsed.promos)
-          ? parsed.promos
-          : getInitialSystemPromos(),
-        quotas: parsed.quotas || {},
-        schedules: parsed.schedules || {},
-      };
-    } catch {
-      const fresh = createInitialSystemState();
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-      return fresh;
-    }
+    return 'Nomor WhatsApp atau password tidak sesuai.';
   }
-
-  private writeRaw(state: BarberDatabaseState): BarberDatabaseState {
-    const profile: CapsterProfile = {
-      ...getInitialCapsterProfile(),
-      ...(state.capsterProfile || {}),
-    };
-    const nextState: BarberDatabaseState = {
-      ...state,
-      version: STORAGE_VERSION,
-      capsterProfile: profile,
-      capsters: mergeSystemCapsters(state.capsters, profile),
-      promos: Array.isArray(state.promos)
-        ? state.promos
-        : getInitialSystemPromos(),
-      lastUpdatedAt: Date.now(),
-    };
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-    }
-    return nextState;
+  if (code === 'auth/too-many-requests') {
+    return 'Terlalu banyak percobaan gagal. Coba lagi beberapa saat lagi.';
   }
+  if (code === 'auth/network-request-failed') {
+    return 'Koneksi internet bermasalah. Periksa jaringan Anda lalu coba lagi.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password terlalu lemah. Gunakan minimal 6 karakter.';
+  }
+  return err instanceof Error ? err.message : 'Terjadi kesalahan autentikasi.';
+}
 
-  // =========================================================================
-  // ROLE & SESSION MANAGEMENT
-  // =========================================================================
-
-  public getSessionRole(): SessionRole {
-    if (typeof window === 'undefined') return null;
-    const role = window.localStorage.getItem(SESSION_ROLE_KEY);
-    if (role === 'pelanggan' && this.getCustomerSessionId()) {
-      return 'pelanggan';
-    }
-    if (role === 'capster' && this.getCapsterSessionId()) {
-      return 'capster';
-    }
+async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
+  const user = firebaseAuth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
     return null;
   }
+}
 
-  public getCustomerSessionId(): string | null {
-    if (typeof window === 'undefined') return null;
-    return window.localStorage.getItem(CUSTOMER_SESSION_ID_KEY);
+async function apiRequest<T>(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: unknown;
+    includeCapsterSession?: boolean;
+    requireAuth?: boolean;
+  } = {}
+): Promise<ServiceResult<T>> {
+  const {
+    method = 'POST',
+    body,
+    includeCapsterSession = false,
+    requireAuth = true,
+  } = options;
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_STATE',
+      message: 'Koneksi terputus. Sambungkan internet terlebih dahulu.',
+    };
   }
 
-  public getCapsterSessionId(): string | null {
-    if (typeof window === 'undefined') return null;
-    return window.localStorage.getItem(CAPSTER_SESSION_ID_KEY);
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
   }
 
-  private requireCapsterRole(): ServiceResult<Capster> {
-    const role = this.getSessionRole();
-    const capsterId = this.getCapsterSessionId();
-    if (role !== 'capster' || !capsterId) {
+  if (requireAuth) {
+    const token = await getCurrentIdToken();
+    if (!token) {
       return {
         ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Halaman dan aksi ini khusus capster.',
+        errorCode: 'AUTH_REQUIRED',
+        message: 'Sesi login Anda belum aktif. Silakan masuk kembali.',
       };
     }
-    const state = this.readRaw();
-    const capster = state.capsters.find((c) => c.id === capsterId);
-    if (!capster) {
-      return {
-        ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Sesi capster tidak valid.',
-      };
-    }
-    return { ok: true, data: capster };
+    headers['Authorization'] = `Bearer ${token}`;
   }
 
-  /**
-   * Evaluasi berkala waktu nyata WIB:
-   * 1) Booking terlambat > 15 menit -> otomatis Canceled ('otomatis')
-   * 2) Antrean walk-in Waiting dari hari operasional sebelumnya -> otomatis Kedaluwarsa
-   */
-  public syncAndGetState(): BarberDatabaseState {
-    const state = this.readRaw();
-    const nowMs = Date.now();
-    const activeSessionKey = getOperationalSessionKey(nowMs);
-    let changed = false;
-
-    const updatedBookings = state.bookings.map((b) => {
-      if (b.status !== 'Booked') return b;
-      const slotMs = parseWibEpochMs(b.tanggal, b.jamSlot);
-      const deadlineMs = slotMs + LATE_TOLERANCE_MINUTES * 60_000;
-      if (nowMs > deadlineMs) {
-        changed = true;
-        return {
-          ...b,
-          status: 'Canceled' as const,
-          alasanBatal: 'otomatis' as const,
-          catatanBatal: 'Terlambat melewati batas toleransi 15 menit',
-        };
-      }
-      return b;
-    });
-
-    const updatedWalkins = state.walkinQueue.map((w) => {
-      if (w.status !== 'Waiting') return w;
-      const itemKey = w.kunciHariOperasional || w.tanggal;
-      // Kedaluwarsa jika bukan sesi operasional berjalan atau jam tutup hari tersebut sudah lewat
-      const itemHours = getOperationalHoursForDate(itemKey);
-      const itemCloseMs = parseWibEpochMs(itemKey, itemHours.tutup);
-      if (itemKey < activeSessionKey || nowMs >= itemCloseMs) {
-        changed = true;
-        return {
-          ...w,
-          status: 'Kedaluwarsa' as const,
-        };
-      }
-      return w;
-    });
-
-    if (changed) {
-      return this.writeRaw({
-        ...state,
-        bookings: updatedBookings,
-        walkinQueue: updatedWalkins,
-      });
+  if (includeCapsterSession) {
+    const sessId = getExistingCapsterSessionId();
+    if (sessId) {
+      headers['x-capster-session-id'] = sessId;
     }
-    return state;
+  }
+
+  try {
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+
+    const json = (await res.json().catch(() => null)) as
+      | (ServiceResult<T> & Record<string, unknown>)
+      | null;
+
+    if (!json) {
+      return {
+        ok: false,
+        errorCode: 'SERVER_ERROR',
+        message: `Server mengembalikan respons tidak valid (HTTP ${res.status}).`,
+      };
+    }
+
+    if (!res.ok || json.ok === false) {
+      return {
+        ok: false,
+        errorCode:
+          (json.errorCode as ServiceResult['errorCode']) ||
+          (res.status === 409
+            ? 'SESSION_CONFLICT'
+            : res.status === 401 || res.status === 403
+              ? 'UNAUTHORIZED'
+              : 'SERVER_ERROR'),
+        message:
+          (typeof json.message === 'string' && json.message) ||
+          'Permintaan gagal diproses oleh server.',
+        conflictBookings: json.conflictBookings as DataBooking[] | undefined,
+      };
+    }
+
+    return json;
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'SERVER_ERROR',
+      message:
+        'Gagal terhubung ke server. Periksa koneksi internet Anda dan coba lagi.',
+    };
+  }
+}
+
+class BarberFirebaseService {
+  // =========================================================================
+  // SINKRONISASI WAKTU SERVER WIB
+  // =========================================================================
+
+  public async fetchServerTime(): Promise<{
+    ok: boolean;
+    serverNowMs: number;
+    offsetMs: number;
+  }> {
+    const t0 = Date.now();
+    try {
+      const res = await fetch('/api/time', { cache: 'no-store' });
+      const t1 = Date.now();
+      if (!res.ok) {
+        return { ok: false, serverNowMs: t1, offsetMs: 0 };
+      }
+      const data = (await res.json()) as { serverNowMs?: number };
+      if (typeof data.serverNowMs !== 'number') {
+        return { ok: false, serverNowMs: t1, offsetMs: 0 };
+      }
+      const rttHalf = Math.round((t1 - t0) / 2);
+      const estimatedServerNow = data.serverNowMs + rttHalf;
+      return {
+        ok: true,
+        serverNowMs: estimatedServerNow,
+        offsetMs: estimatedServerNow - t1,
+      };
+    } catch {
+      return { ok: false, serverNowMs: Date.now(), offsetMs: 0 };
+    }
   }
 
   // =========================================================================
-  // AUTH PELANGGAN & AUTH CAPSTER (TERPISAH KETAT)
+  // REAL-TIME FIRESTORE LISTENERS
   // =========================================================================
 
-  public registerCustomer(params: {
+  public subscribePublicRealtimeState(params: {
+    onOperationalConfig: (cfg: OperationalConfigDoc | undefined) => void;
+    onQuotas: (quotas: Record<string, DataKuotaAntrean>) => void;
+    onPublicWalkins: (items: DataAntreanWalkin[]) => void;
+    onPublicBookings: (items: DataBooking[]) => void;
+    onSchedules: (schedules: Record<string, DataJadwalSlotCapster>) => void;
+    onPromos: (promos: Promo[]) => void;
+    onCapsterProfile: (profile: CapsterProfile) => void;
+    onSyncMeta?: (meta: { fromCache: boolean; serverTimestampMs: number }) => void;
+    onSnapshotsInSync?: () => void;
+    onError?: (err: unknown) => void;
+  }): Unsubscribe {
+    const unsubs: Unsubscribe[] = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(firestoreDb, 'config', 'operational'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+          if (snap.exists()) {
+            params.onOperationalConfig(snap.data() as OperationalConfigDoc);
+          }
+        },
+        (err) => {
+          params.onError?.(err);
+          try {
+            handleFirestoreError(err, OperationType.GET, 'config/operational');
+          } catch {
+            // Logged by handleFirestoreError
+          }
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'queueSessions'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const quotas: Record<string, DataKuotaAntrean> = {};
+          snap.forEach((d) => {
+            const raw = d.data() as {
+              sessionKey?: string;
+              kuotaMaksimal?: number;
+              kuotaTerpakai?: number;
+            };
+            const key = raw.sessionKey || d.id;
+            quotas[key] = {
+              tanggal: key,
+              kuotaMaksimal:
+                typeof raw.kuotaMaksimal === 'number'
+                  ? raw.kuotaMaksimal
+                  : WALKIN_DAILY_QUOTA,
+              kuotaTerpakai:
+                typeof raw.kuotaTerpakai === 'number' ? raw.kuotaTerpakai : 0,
+            };
+          });
+          params.onQuotas(quotas);
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'queuePublic'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const items: DataAntreanWalkin[] = snap.docs.map((d) => {
+            const raw = d.data() as PublicQueueDocRaw;
+            return {
+              id: raw.id || d.id,
+              nomorAntrean: raw.nomorAntrean,
+              tanggal: raw.tanggal,
+              kunciHariOperasional: raw.kunciHariOperasional || raw.tanggal,
+              namaPelanggan: raw.namaSamaran || 'Tamu',
+              waktuAmbil: raw.waktuAmbil,
+              status: raw.status,
+              capsterId: raw.capsterId || 'hasan',
+              waktuMulai: raw.waktuMulai,
+              waktuSelesai: raw.waktuSelesai,
+              durasiAktual: raw.durasiAktual,
+              layananRingkas: raw.layananRingkas,
+            };
+          });
+          params.onPublicWalkins(items);
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'bookingsPublic'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const items: DataBooking[] = snap.docs.map((d) => {
+            const raw = d.data() as PublicBookingDocRaw;
+            return {
+              id: raw.id || d.id,
+              kodeTiket: (raw.id || d.id).slice(0, 12).toUpperCase(),
+              nama: 'Pelanggan',
+              nomorWhatsApp: '',
+              capsterId: raw.capsterId || 'hasan',
+              tanggal: raw.tanggal,
+              jamSlot: raw.jamSlot,
+              slotTercakup: raw.slotTercakup,
+              status: raw.status,
+              alasanBatal: null,
+              durasiTotalMenit: raw.durasiTotalMenit,
+              waktuDibuat: raw.waktuDibuat,
+              waktuMulai: raw.waktuMulai,
+              waktuSelesai: raw.waktuSelesai,
+              durasiAktual: raw.durasiAktual,
+            };
+          });
+          params.onPublicBookings(items);
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'schedules'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const schedules: Record<string, DataJadwalSlotCapster> = {};
+          snap.forEach((d) => {
+            schedules[d.id] = d.data() as DataJadwalSlotCapster;
+          });
+          params.onSchedules(schedules);
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'promos'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const promos = snap.docs.map((d) => d.data() as Promo);
+          params.onPromos(
+            promos.length > 0 ? promos : getInitialSystemPromos()
+          );
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
+        doc(firestoreDb, 'capsterProfile', 'hasan'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (snap.exists()) {
+            params.onCapsterProfile({
+              ...getInitialCapsterProfile(),
+              ...(snap.data() as Partial<CapsterProfile>),
+            });
+          } else {
+            params.onCapsterProfile(getInitialCapsterProfile());
+          }
+          params.onSyncMeta?.({
+            fromCache: snap.metadata.fromCache,
+            serverTimestampMs: Date.now(),
+          });
+        },
+        (err) => {
+          params.onError?.(err);
+        }
+      )
+    );
+
+    if (params.onSnapshotsInSync) {
+      unsubs.push(onSnapshotsInSync(firestoreDb, params.onSnapshotsInSync));
+    }
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }
+
+  public subscribePrivateRealtimeState(params: {
+    role: Exclude<SessionRole, null>;
+    uid: string;
+    onCustomers: (customers: Customer[]) => void;
+    onPrivateWalkins: (items: DataAntreanWalkin[]) => void;
+    onPrivateBookings: (items: DataBooking[]) => void;
+    onError?: (err: unknown) => void;
+  }): Unsubscribe {
+    const unsubs: Unsubscribe[] = [];
+
+    if (params.role === 'pelanggan') {
+      unsubs.push(
+        onSnapshot(
+          doc(firestoreDb, 'customers', params.uid),
+          (snap) => {
+            if (snap.exists()) {
+              params.onCustomers([snap.data() as Customer]);
+            } else {
+              params.onCustomers([]);
+            }
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(firestoreDb, 'queuePrivate'),
+            where('customerId', '==', params.uid)
+          ),
+          (snap) => {
+            params.onPrivateWalkins(
+              snap.docs.map((d) => d.data() as DataAntreanWalkin)
+            );
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(firestoreDb, 'bookingsPrivate'),
+            where('customerId', '==', params.uid)
+          ),
+          (snap) => {
+            params.onPrivateBookings(
+              snap.docs.map((d) => d.data() as DataBooking)
+            );
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+    } else if (params.role === 'capster') {
+      unsubs.push(
+        onSnapshot(
+          collection(firestoreDb, 'customers'),
+          (snap) => {
+            params.onCustomers(snap.docs.map((d) => d.data() as Customer));
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(firestoreDb, 'queuePrivate'),
+          (snap) => {
+            params.onPrivateWalkins(
+              snap.docs.map((d) => d.data() as DataAntreanWalkin)
+            );
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(firestoreDb, 'bookingsPrivate'),
+          (snap) => {
+            params.onPrivateBookings(
+              snap.docs.map((d) => d.data() as DataBooking)
+            );
+          },
+          (err) => {
+            params.onError?.(err);
+          }
+        )
+      );
+    }
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }
+
+  // =========================================================================
+  // AUTH PELANGGAN & CAPSTER (FIREBASE AUTH + SERVER SESSION LOCK)
+  // =========================================================================
+
+  public async registerCustomer(params: {
     nama: string;
     nomorWhatsApp: string;
     email?: string;
     password: string;
     capsterFavoritId?: string;
-  }): ServiceResult<{ customer: Customer; state: BarberDatabaseState }> {
+  }): Promise<ServiceResult<{ customer: Customer }>> {
+    if (firebaseAuth.currentUser) {
+      const existingToken = await firebaseAuth.currentUser
+        .getIdTokenResult()
+        .catch(() => null);
+      if (existingToken?.claims?.role === 'capster') {
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message:
+            'Anda sedang masuk sebagai capster. Keluar terlebih dahulu untuk mendaftar sebagai pelanggan.',
+        };
+      }
+    }
+
     const namaTrim = params.nama.trim();
     if (namaTrim.length < 3) {
       return {
@@ -536,62 +906,80 @@ class BarberLocalStorageService {
       };
     }
 
-    const state = this.syncAndGetState();
-    const exists = state.customers.some(
-      (c) => c.nomorWhatsApp === waCheck.normalized
-    );
-    if (exists) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_STATE',
+        message: 'Koneksi terputus. Sambungkan internet untuk mendaftar akun.',
+      };
+    }
+
+    try {
+      const cred = await createUserWithEmailAndPassword(
+        firebaseAuth,
+        waToSyntheticEmail(waCheck.normalized),
+        params.password
+      );
+
+      const validCapster = SYSTEM_CAPSTERS.some(
+        (c) => c.id === params.capsterFavoritId
+      )
+        ? params.capsterFavoritId
+        : SYSTEM_CAPSTERS[0]?.id;
+
+      const customerPayload: Customer = {
+        id: cred.user.uid,
+        nama: namaTrim,
+        nomorWhatsApp: waCheck.normalized,
+        email: emailCheck.cleaned ?? undefined,
+        capsterFavoritId: validCapster,
+        dibuatPada: Date.now(),
+        totalKunjungan: 0,
+      };
+
+      const firestorePayload: Record<string, unknown> = {
+        id: customerPayload.id,
+        nama: customerPayload.nama,
+        nomorWhatsApp: customerPayload.nomorWhatsApp,
+        dibuatPada: customerPayload.dibuatPada,
+        totalKunjungan: 0,
+      };
+      if (customerPayload.email) {
+        firestorePayload.email = customerPayload.email;
+      }
+      if (customerPayload.capsterFavoritId) {
+        firestorePayload.capsterFavoritId = customerPayload.capsterFavoritId;
+      }
+
+      await setDoc(doc(firestoreDb, 'customers', cred.user.uid), firestorePayload);
+
+      // Sinkronisasi non-blocking ke Database_Pelanggan Google Sheet
+      await apiRequest('/api/customer/sync-sheet', {
+        method: 'POST',
+        body: {},
+        requireAuth: true,
+      }).catch(() => {});
+
+      return {
+        ok: true,
+        data: { customer: customerPayload },
+      };
+    } catch (err) {
       return {
         ok: false,
         errorCode: 'VALIDATION_ERROR',
-        message: 'Nomor sudah terdaftar, silakan masuk',
+        message: mapAuthErrorToIndonesian(err, 'register'),
       };
     }
-
-    const validCapster = SYSTEM_CAPSTERS.find(
-      (c) => c.id === params.capsterFavoritId
-    )
-      ? params.capsterFavoritId
-      : SYSTEM_CAPSTERS[0]?.id;
-
-    const newCustomer: Customer = {
-      id: `cust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      nama: namaTrim,
-      nomorWhatsApp: waCheck.normalized,
-      email: emailCheck.cleaned,
-      passwordHash: hashPasswordDemo(params.password),
-      capsterFavoritId: validCapster,
-      dibuatPada: Date.now(),
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      customers: [...state.customers, newCustomer],
-    });
-    this.setCustomerSession(newCustomer.id);
-
-    return {
-      ok: true,
-      data: { customer: newCustomer, state: nextState },
-    };
   }
 
-  public loginCustomer(
+  public async loginCustomer(
     nomorWhatsApp: string,
     password: string
-  ): ServiceResult<{ customer: Customer; state: BarberDatabaseState }> {
-    if (this.getSessionRole() === 'capster') {
-      return {
-        ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Akun ini bukan akun pelanggan.',
-      };
-    }
-
-    const state = this.syncAndGetState();
+  ): Promise<ServiceResult<{ customer: Customer }>> {
     const trimmedInput = nomorWhatsApp.trim().toLowerCase();
     if (
-      state.capsters.some(
+      SYSTEM_CAPSTERS.some(
         (c) => c.username.trim().toLowerCase() === trimmedInput
       )
     ) {
@@ -600,6 +988,19 @@ class BarberLocalStorageService {
         errorCode: 'UNAUTHORIZED',
         message: 'Akun ini bukan akun pelanggan.',
       };
+    }
+
+    if (firebaseAuth.currentUser) {
+      const existingToken = await firebaseAuth.currentUser
+        .getIdTokenResult()
+        .catch(() => null);
+      if (existingToken?.claims?.role === 'capster') {
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message: 'Akun ini bukan akun pelanggan.',
+        };
+      }
     }
 
     const waCheck = validateIndonesianWhatsApp(nomorWhatsApp);
@@ -618,183 +1019,75 @@ class BarberLocalStorageService {
       };
     }
 
-    const customer = state.customers.find(
-      (c) => c.nomorWhatsApp === waCheck.normalized
-    );
-    if (!customer || customer.passwordHash !== hashPasswordDemo(password)) {
+    try {
+      const cred = await signInWithEmailAndPassword(
+        firebaseAuth,
+        waToSyntheticEmail(waCheck.normalized),
+        password
+      );
+
+      const tokenRes = await cred.user.getIdTokenResult(true);
+      if (tokenRes.claims?.role === 'capster') {
+        await signOut(firebaseAuth);
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message: 'Akun ini bukan akun pelanggan.',
+        };
+      }
+
+      const custRef = doc(firestoreDb, 'customers', cred.user.uid);
+      const custSnap = await getDoc(custRef);
+
+      let customer: Customer;
+      if (custSnap.exists()) {
+        customer = custSnap.data() as Customer;
+      } else {
+        customer = {
+          id: cred.user.uid,
+          nama: 'Pelanggan',
+          nomorWhatsApp: waCheck.normalized,
+          capsterFavoritId: SYSTEM_CAPSTERS[0]?.id,
+          dibuatPada: Date.now(),
+          totalKunjungan: 0,
+        };
+        await setDoc(custRef, customer);
+      }
+
+      return { ok: true, data: { customer } };
+    } catch (err) {
       return {
         ok: false,
         errorCode: 'VALIDATION_ERROR',
-        message: 'Nomor WhatsApp atau password tidak sesuai.',
+        message: mapAuthErrorToIndonesian(err, 'login'),
       };
     }
-
-    this.setCustomerSession(customer.id);
-    return {
-      ok: true,
-      data: { customer, state },
-    };
   }
 
-  public logoutCustomer(): void {
-    if (typeof window === 'undefined') return;
-    if (window.localStorage.getItem(SESSION_ROLE_KEY) === 'pelanggan') {
-      window.localStorage.removeItem(SESSION_ROLE_KEY);
+  public async logoutCustomer(): Promise<void> {
+    try {
+      await signOut(firebaseAuth);
+    } catch {
+      // Abaikan error signOut
     }
-    window.localStorage.removeItem(CUSTOMER_SESSION_ID_KEY);
   }
 
-  private setCustomerSession(customerId: string): void {
-    if (typeof window === 'undefined') return;
-    window.localStorage.removeItem(CAPSTER_SESSION_ID_KEY);
-    window.localStorage.setItem(SESSION_ROLE_KEY, 'pelanggan');
-    window.localStorage.setItem(CUSTOMER_SESSION_ID_KEY, customerId);
-  }
-
-  public getCurrentCustomer(state?: BarberDatabaseState): Customer | null {
-    if (this.getSessionRole() !== 'pelanggan') return null;
-    const id = this.getCustomerSessionId();
-    if (!id) return null;
-    const current = state || this.readRaw();
-    return current.customers.find((c) => c.id === id) || null;
-  }
-
-  public loginCapster(
-    username: string,
-    password: string
-  ): ServiceResult<Capster> {
-    if (this.getSessionRole() === 'pelanggan') {
+  public async updateCustomerProfile(params: {
+    nama: string;
+    email?: string;
+    capsterFavoritId?: string;
+    currentPassword?: string;
+    newPassword?: string;
+  }): Promise<ServiceResult<{ customer: Customer }>> {
+    const user = firebaseAuth.currentUser;
+    if (!user) {
       return {
         ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Akun ini bukan akun capster.',
+        errorCode: 'AUTH_REQUIRED',
+        message: 'Sesi pelanggan tidak aktif.',
       };
     }
 
-    const cleanUser = username.trim().toLowerCase();
-    if (!cleanUser || !password) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Username dan password wajib diisi.',
-      };
-    }
-
-    const state = this.syncAndGetState();
-    const waCheck = validateIndonesianWhatsApp(username);
-    if (
-      waCheck.valid &&
-      state.customers.some((c) => c.nomorWhatsApp === waCheck.normalized)
-    ) {
-      return {
-        ok: false,
-        errorCode: 'UNAUTHORIZED',
-        message: 'Akun ini bukan akun capster.',
-      };
-    }
-
-    const found = state.capsters.find(
-      (c) => c.username.trim().toLowerCase() === cleanUser
-    );
-    if (!found || found.passwordHash !== hashPasswordDemo(password)) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Username atau password salah.',
-      };
-    }
-
-    if (typeof window !== 'undefined') {
-      window.localStorage.removeItem(CUSTOMER_SESSION_ID_KEY);
-      window.localStorage.setItem(SESSION_ROLE_KEY, 'capster');
-      window.localStorage.setItem(CAPSTER_SESSION_ID_KEY, found.id);
-    }
-    return { ok: true, data: found };
-  }
-
-  public logoutCapster(): void {
-    if (typeof window === 'undefined') return;
-    if (window.localStorage.getItem(SESSION_ROLE_KEY) === 'capster') {
-      window.localStorage.removeItem(SESSION_ROLE_KEY);
-    }
-    window.localStorage.removeItem(CAPSTER_SESSION_ID_KEY);
-  }
-
-  public getCurrentCapster(): Capster | null {
-    if (this.getSessionRole() !== 'capster') return null;
-    const id = this.getCapsterSessionId();
-    if (!id) return null;
-    const state = this.readRaw();
-    return state.capsters.find((c) => c.id === id) || null;
-  }
-
-  public changeCapsterPassword(params: {
-    currentPassword: string;
-    newPassword: string;
-    confirmPassword: string;
-  }): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    if (!params.currentPassword) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Password saat ini wajib diisi.',
-      };
-    }
-
-    if (
-      hashPasswordDemo(params.currentPassword) !== auth.data.passwordHash
-    ) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Password saat ini salah.',
-      };
-    }
-
-    if (!params.newPassword || params.newPassword.length < 6) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Password baru wajib minimal 6 karakter.',
-      };
-    }
-
-    if (params.newPassword !== params.confirmPassword) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Konfirmasi password baru tidak sama.',
-      };
-    }
-
-    const state = this.syncAndGetState();
-    const updatedHash = hashPasswordDemo(params.newPassword);
-    const nextCapsters = state.capsters.map((c) =>
-      c.id === auth.data!.id ? { ...c, passwordHash: updatedHash } : c
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      capsters: nextCapsters,
-    });
-    return { ok: true, data: nextState };
-  }
-
-  public updateCustomerProfile(
-    customerId: string,
-    params: {
-      nama: string;
-      email?: string;
-      capsterFavoritId?: string;
-      currentPassword?: string;
-      newPassword?: string;
-    }
-  ): ServiceResult<{ customer: Customer; state: BarberDatabaseState }> {
     const namaTrim = params.nama.trim();
     if (namaTrim.length < 3) {
       return {
@@ -813,17 +1106,6 @@ class BarberLocalStorageService {
       };
     }
 
-    const state = this.syncAndGetState();
-    const existing = state.customers.find((c) => c.id === customerId);
-    if (!existing) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Akun pelanggan tidak ditemukan.',
-      };
-    }
-
-    let nextPasswordHash = existing.passwordHash;
     if (params.newPassword) {
       if (params.newPassword.length < 6) {
         return {
@@ -832,104 +1114,331 @@ class BarberLocalStorageService {
           message: 'Password baru minimal 6 karakter.',
         };
       }
-      if (
-        !params.currentPassword ||
-        hashPasswordDemo(params.currentPassword) !== existing.passwordHash
-      ) {
+      if (!params.currentPassword) {
         return {
           ok: false,
           errorCode: 'VALIDATION_ERROR',
-          message: 'Password saat ini tidak sesuai.',
+          message: 'Password saat ini wajib diisi untuk mengganti password.',
         };
       }
-      nextPasswordHash = hashPasswordDemo(params.newPassword);
+      if (!user.email) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_STATE',
+          message: 'Identitas akun tidak lengkap.',
+        };
+      }
+      try {
+        const credential = EmailAuthProvider.credential(
+          user.email,
+          params.currentPassword
+        );
+        await reauthenticateWithCredential(user, credential);
+        await updatePassword(user, params.newPassword);
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: 'VALIDATION_ERROR',
+          message: mapAuthErrorToIndonesian(err, 'password'),
+        };
+      }
     }
+
+    const custRef = doc(firestoreDb, 'customers', user.uid);
+    const snap = await getDoc(custRef);
+    if (!snap.exists()) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        message: 'Akun pelanggan tidak ditemukan.',
+      };
+    }
+
+    const existing = snap.data() as Customer;
+    const nextEmail = emailCheck.cleaned ?? null;
+    const nextCapster = params.capsterFavoritId?.trim() || null;
+
+    await updateDoc(custRef, {
+      nama: namaTrim,
+      email: nextEmail,
+      capsterFavoritId: nextCapster,
+    });
 
     const updatedCustomer: Customer = {
       ...existing,
       nama: namaTrim,
-      email: emailCheck.cleaned,
-      capsterFavoritId: params.capsterFavoritId || SYSTEM_CAPSTERS[0]?.id,
-      passwordHash: nextPasswordHash,
+      email: nextEmail || undefined,
+      capsterFavoritId: nextCapster || undefined,
     };
 
-    const nextWalkins = state.walkinQueue.map((w) =>
-      w.customerId === customerId &&
-      (w.status === 'Waiting' || w.status === 'In-Service')
-        ? { ...w, namaPelanggan: namaTrim }
-        : w
-    );
-
-    const nextBookings = state.bookings.map((b) =>
-      b.customerId === customerId &&
-      (b.status === 'Booked' || b.status === 'In-Service')
-        ? { ...b, nama: namaTrim }
-        : b
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      customers: state.customers.map((c) =>
-        c.id === customerId ? updatedCustomer : c
-      ),
-      walkinQueue: nextWalkins,
-      bookings: nextBookings,
-    });
+    // Sinkronkan nama pada tiket aktif + upsert Database_Pelanggan di Sheet (non-blocking)
+    await apiRequest('/api/customer/sync-sheet', {
+      method: 'POST',
+      body: {},
+      requireAuth: true,
+    }).catch(() => {});
 
     return {
       ok: true,
-      data: { customer: updatedCustomer, state: nextState },
+      data: { customer: updatedCustomer },
     };
   }
 
-  public deleteCustomerAccount(
-    customerId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const state = this.syncAndGetState();
-    const exists = state.customers.some((c) => c.id === customerId);
-    if (!exists) {
+  public async deleteCustomerAccount(): Promise<ServiceResult<void>> {
+    const res = await apiRequest<void>('/api/customer/delete-account', {
+      method: 'POST',
+      body: {},
+      requireAuth: true,
+    });
+    if (res.ok) {
+      await signOut(firebaseAuth).catch(() => {});
+    }
+    return res;
+  }
+
+  public async loginCapster(
+    username: string,
+    password: string
+  ): Promise<ServiceResult<Capster>> {
+    if (firebaseAuth.currentUser) {
+      const tokenRes = await firebaseAuth.currentUser
+        .getIdTokenResult()
+        .catch(() => null);
+      if (tokenRes && tokenRes.claims?.role !== 'capster') {
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message: 'Akun ini bukan akun capster.',
+        };
+      }
+    }
+
+    const cleanUser = username.trim().toLowerCase();
+    if (!cleanUser || !password) {
       return {
         ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Akun tidak ditemukan.',
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Username dan password wajib diisi.',
       };
     }
 
-    const nextWalkins = state.walkinQueue.map((w) =>
-      w.customerId === customerId && w.status === 'Waiting'
-        ? { ...w, status: 'Canceled' as const }
-        : w
-    );
-    const nextBookings = state.bookings.map((b) =>
-      b.customerId === customerId && b.status === 'Booked'
-        ? {
-            ...b,
-            status: 'Canceled' as const,
-            alasanBatal: 'manual' as const,
-          }
-        : b
-    );
+    const waCheck = validateIndonesianWhatsApp(username);
+    if (waCheck.valid) {
+      return {
+        ok: false,
+        errorCode: 'UNAUTHORIZED',
+        message: 'Akun ini bukan akun capster.',
+      };
+    }
 
-    const nextState = this.writeRaw({
-      ...state,
-      customers: state.customers.filter((c) => c.id !== customerId),
-      walkinQueue: nextWalkins,
-      bookings: nextBookings,
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_STATE',
+        message: 'Koneksi terputus. Sambungkan internet untuk login capster.',
+      };
+    }
+
+    try {
+      const cred = await signInWithEmailAndPassword(
+        firebaseAuth,
+        capsterUsernameToEmail(cleanUser),
+        password
+      );
+
+      const tokenRes = await cred.user.getIdTokenResult(true);
+      if (tokenRes.claims?.role !== 'capster') {
+        await signOut(firebaseAuth);
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message: 'Akun ini bukan akun capster.',
+        };
+      }
+
+      const sessionId = getOrCreateCapsterSessionId();
+      const deviceInfo =
+        typeof navigator !== 'undefined'
+          ? navigator.userAgent.slice(0, 160)
+          : 'Web Browser';
+
+      const sessRes = await apiRequest<void>('/api/capster/session', {
+        method: 'POST',
+        body: { sessionId, deviceInfo },
+        includeCapsterSession: true,
+        requireAuth: true,
+      });
+
+      if (!sessRes.ok) {
+        clearCapsterSessionId();
+        await signOut(firebaseAuth).catch(() => {});
+        return {
+          ok: false,
+          errorCode: sessRes.errorCode || 'SESSION_CONFLICT',
+          message:
+            sessRes.message ||
+            'Akun capster sedang aktif di perangkat lain. Keluar dari perangkat tersebut terlebih dahulu.',
+        };
+      }
+
+      clearCapsterSessionNoticeStorage();
+      const capster =
+        SYSTEM_CAPSTERS.find((c) => c.username === cleanUser) ||
+        SYSTEM_CAPSTERS[0];
+      return { ok: true, data: capster };
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found'
+      ) {
+        return {
+          ok: false,
+          errorCode: 'VALIDATION_ERROR',
+          message: 'Username atau password salah.',
+        };
+      }
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR',
+        message: mapAuthErrorToIndonesian(err, 'login'),
+      };
+    }
+  }
+
+  public async ensureCapsterSession(): Promise<ServiceResult<void>> {
+    const sessionId = getExistingCapsterSessionId();
+    if (!sessionId) {
+      return {
+        ok: false,
+        errorCode: 'SESSION_CONFLICT',
+        message: 'Sesi berakhir karena akun masuk di perangkat lain',
+      };
+    }
+    const deviceInfo =
+      typeof navigator !== 'undefined'
+        ? navigator.userAgent.slice(0, 160)
+        : 'Web Browser';
+    return apiRequest<void>('/api/capster/session', {
+      method: 'POST',
+      body: { sessionId, deviceInfo },
+      includeCapsterSession: true,
+      requireAuth: true,
     });
+  }
 
-    this.logoutCustomer();
-    return { ok: true, data: nextState };
+  public async sendCapsterHeartbeat(): Promise<
+    ServiceResult<{ serverNowMs?: number }>
+  > {
+    const sessionId = getExistingCapsterSessionId();
+    if (!sessionId) {
+      return {
+        ok: false,
+        errorCode: 'SESSION_CONFLICT',
+        message: 'Sesi berakhir karena akun masuk di perangkat lain',
+      };
+    }
+    return apiRequest<{ serverNowMs?: number }>('/api/capster/heartbeat', {
+      method: 'POST',
+      body: { sessionId },
+      includeCapsterSession: true,
+      requireAuth: true,
+    });
+  }
+
+  public async logoutCapster(): Promise<void> {
+    const sessionId = getExistingCapsterSessionId();
+    try {
+      if (firebaseAuth.currentUser && sessionId) {
+        await apiRequest('/api/capster/logout', {
+          method: 'POST',
+          body: { sessionId },
+          includeCapsterSession: true,
+          requireAuth: true,
+        });
+      }
+    } catch {
+      // Abaikan error saat logout
+    } finally {
+      clearCapsterSessionId();
+      await signOut(firebaseAuth).catch(() => {});
+    }
+  }
+
+  public async changeCapsterPassword(params: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }): Promise<ServiceResult<void>> {
+    const user = firebaseAuth.currentUser;
+    if (!user || !user.email) {
+      return {
+        ok: false,
+        errorCode: 'UNAUTHORIZED',
+        message: 'Sesi capster tidak aktif.',
+      };
+    }
+    if (!params.currentPassword) {
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Password saat ini wajib diisi.',
+      };
+    }
+    if (!params.newPassword || params.newPassword.length < 6) {
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Password baru wajib minimal 6 karakter.',
+      };
+    }
+    if (params.newPassword !== params.confirmPassword) {
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Konfirmasi password baru tidak sama.',
+      };
+    }
+
+    try {
+      const credential = EmailAuthProvider.credential(
+        user.email,
+        params.currentPassword
+      );
+      await reauthenticateWithCredential(user, credential);
+      await updatePassword(user, params.newPassword);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR',
+        message: mapAuthErrorToIndonesian(err, 'password'),
+      };
+    }
   }
 
   // =========================================================================
-  // KUOTA, JADWAL & ESTIMASI (REAL-TIME WIB)
+  // KUOTA, JADWAL & ESTIMASI MURNI (BERBASIS STATE REALTIME + SERVER TIME)
   // =========================================================================
+
+  public getActivePromos(
+    state: BarberDatabaseState,
+    nowMs: number = Date.now()
+  ): Promo[] {
+    return (state.promos || []).filter((p) => isPromoActiveNow(p, nowMs));
+  }
 
   public getQuotaForOperationalDay(
     state: BarberDatabaseState,
     operationalDayKey: string
   ): DataKuotaAntrean {
     const existing = state.quotas[operationalDayKey];
+    const defaultMax =
+      state.operationalConfig?.kuotaHarianDefault ?? WALKIN_DAILY_QUOTA;
     const countUsed = state.walkinQueue.filter(
       (q) =>
         (q.kunciHariOperasional || q.tanggal) === operationalDayKey &&
@@ -938,8 +1447,10 @@ class BarberLocalStorageService {
 
     return {
       tanggal: operationalDayKey,
-      kuotaMaksimal: existing ? existing.kuotaMaksimal : WALKIN_DAILY_QUOTA,
-      kuotaTerpakai: countUsed,
+      kuotaMaksimal: existing ? existing.kuotaMaksimal : defaultMax,
+      kuotaTerpakai: existing
+        ? Math.max(existing.kuotaTerpakai, countUsed)
+        : countUsed,
     };
   }
 
@@ -1035,7 +1546,8 @@ class BarberLocalStorageService {
     state: BarberDatabaseState,
     capsterId: string,
     tanggal: string,
-    excludeBookingId?: string
+    excludeBookingId?: string,
+    nowMs: number = Date.now()
   ): {
     config: DataJadwalSlotCapster;
     slots: ComputedSlotInfo[];
@@ -1045,7 +1557,6 @@ class BarberLocalStorageService {
       return { config, slots: [] };
     }
     const hours = generateHourSlots(config.jamKerja.buka, config.jamKerja.tutup);
-    const nowMs = Date.now();
 
     const slots: ComputedSlotInfo[] = hours.map((jam) => {
       const slotEpoch = parseWibEpochMs(tanggal, jam);
@@ -1058,7 +1569,6 @@ class BarberLocalStorageService {
           this.getBookingCoveredSlots(b).includes(jam)
       );
       const manualEntry = config.manualSlots[jam];
-      // Slot yang waktunya sudah lewat otomatis tidak bisa dipilih
       const sudahLewat = nowMs >= slotEpoch;
 
       let status: SlotStatus = 'Available';
@@ -1098,10 +1608,9 @@ class BarberLocalStorageService {
 
   public getQueueEstimation(
     state: BarberDatabaseState,
-    operationalDayKey: string
+    operationalDayKey: string,
+    nowMs: number = Date.now()
   ): QueueEstimationSummary {
-    const nowMs = Date.now();
-
     const completedWalkins = state.walkinQueue.filter(
       (q) =>
         (q.kunciHariOperasional || q.tanggal) === operationalDayKey &&
@@ -1199,7 +1708,6 @@ class BarberLocalStorageService {
       }),
     ].sort((a, b) => a.waktuMulai - b.waktuMulai);
 
-    // Sisa waktu pelanggan yang sedang In-Service (0 jika tidak ada)
     const sisaWaktuInServiceMenit =
       inServiceDetails.length > 0
         ? Math.min(...inServiceDetails.map((d) => d.estimasiSisaMenit))
@@ -1218,920 +1726,170 @@ class BarberLocalStorageService {
   }
 
   // =========================================================================
-  // UC-01: AMBIL NOMOR ANTREAN WALK-IN
+  // AKSI PELANGGAN (TRANSAKSI SERVER ATOMIK)
   // =========================================================================
-  public takeWalkinQueue(params: {
-    customerId?: string;
+
+  public async takeWalkinQueue(params: {
     capsterId?: string;
-  }): ServiceResult<{
-    ticket: DataAntreanWalkin;
-    antreanDiDepan: number;
-    estimasiMenit: number;
-    state: BarberDatabaseState;
-  }> {
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const shopStatus = getShopOperationalStatus(nowMs);
-
-    if (!shopStatus.isOpen) {
-      return {
-        ok: false,
-        errorCode: 'SHOP_CLOSED',
-        message:
-          shopStatus.closedMessage ||
-          'Barbershop sedang tutup di luar jam operasional.',
-      };
-    }
-
-    const opKey = shopStatus.operationalDayKey;
-    const customer = params.customerId
-      ? state.customers.find((c) => c.id === params.customerId)
-      : this.getCurrentCustomer(state);
-
-    if (!customer) {
-      return {
-        ok: false,
-        errorCode: 'AUTH_REQUIRED',
-        message: 'Silakan masuk ke akun pelanggan terlebih dahulu.',
-      };
-    }
-
-    // Cek aturan: satu pelanggan hanya boleh punya SATU antrean walk-in aktif per hari operasional
-    const existingActive = state.walkinQueue.find(
-      (w) =>
-        (w.kunciHariOperasional || w.tanggal) === opKey &&
-        w.customerId === customer.id &&
-        (w.status === 'Waiting' || w.status === 'In-Service')
-    );
-    if (existingActive) {
-      return {
-        ok: false,
-        errorCode: 'DUPLICATE_WALKIN',
-        message: `Anda sudah memiliki antrean walk-in aktif hari ini (${existingActive.nomorAntrean}). Satu pelanggan hanya boleh memegang satu antrean aktif per hari.`,
-      };
-    }
-
-    const estBefore = this.getQueueEstimation(state, opKey);
-    const estWaitMs =
-      (estBefore.sisaWaktuInServiceMenit +
-        estBefore.waitingList.length * estBefore.rataRataDurasiMenit) *
-      60_000;
-    const estimatedServiceStartMs = nowMs + estWaitMs;
-
-    const conflictingBooking = state.bookings.find((b) => {
-      if (b.tanggal !== opKey || b.customerId !== customer.id) return false;
-      if (b.status === 'In-Service') return true;
-      if (b.status !== 'Booked') return false;
-      const slotMs = parseWibEpochMs(b.tanggal, b.jamSlot);
-      return Math.abs(estimatedServiceStartMs - slotMs) < 60 * 60_000;
+  }): Promise<
+    ServiceResult<{
+      ticket: DataAntreanWalkin;
+      antreanDiDepan: number;
+      estimasiMenit: number;
+    }>
+  > {
+    return apiRequest('/api/queue/take', {
+      method: 'POST',
+      body: { capsterId: params.capsterId || 'hasan' },
+      requireAuth: true,
     });
-
-    if (conflictingBooking) {
-      return {
-        ok: false,
-        errorCode: 'SCHEDULE_CONFLICT',
-        message: `Waktu perkiraan walk-in bentrok dengan jadwal booking aktif Anda pukul ${conflictingBooking.jamSlot} WIB (${conflictingBooking.kodeTiket}).`,
-      };
-    }
-
-    const quota = this.getQuotaForOperationalDay(state, opKey);
-    if (quota.kuotaTerpakai >= quota.kuotaMaksimal) {
-      return {
-        ok: false,
-        errorCode: 'QUOTA_FULL',
-        message:
-          'Kuota antrean walk-in hari ini sudah penuh. Silakan lakukan booking untuk hari berikutnya.',
-      };
-    }
-
-    // Hitung nomor urut tertinggi pada kunciHariOperasional aktif (reset A001 tiap hari di jam buka)
-    const todayItems = state.walkinQueue.filter(
-      (q) => (q.kunciHariOperasional || q.tanggal) === opKey
-    );
-    const maxSeq = todayItems.reduce((max, item) => {
-      const num = parseInt(item.nomorAntrean.replace(/\D/g, ''), 10);
-      return Number.isNaN(num) ? max : Math.max(max, num);
-    }, 0);
-    const nextSeq = maxSeq + 1;
-    const nomorAntrean = `A${String(nextSeq).padStart(3, '0')}`;
-
-    const chosenCapster =
-      SYSTEM_CAPSTERS.find((c) => c.id === params.capsterId)?.id ||
-      customer.capsterFavoritId ||
-      SYSTEM_CAPSTERS[0]?.id;
-
-    const newTicket: DataAntreanWalkin = {
-      id: `wk-${opKey}-${nextSeq}-${Math.random().toString(36).slice(2, 6)}`,
-      nomorAntrean,
-      tanggal: opKey,
-      kunciHariOperasional: opKey,
-      customerId: customer.id,
-      namaPelanggan: customer.nama,
-      nomorWhatsApp: customer.nomorWhatsApp,
-      waktuAmbil: nowMs,
-      status: 'Waiting',
-      capsterId: chosenCapster,
-    };
-
-    const nextQuota: DataKuotaAntrean = {
-      tanggal: opKey,
-      kuotaMaksimal: quota.kuotaMaksimal,
-      kuotaTerpakai: quota.kuotaTerpakai + 1,
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      walkinQueue: [...state.walkinQueue, newTicket],
-      quotas: {
-        ...state.quotas,
-        [opKey]: nextQuota,
-      },
-    });
-
-    const est = this.getQueueEstimation(nextState, opKey);
-    const antreanDiDepan = Math.max(
-      0,
-      est.waitingList.findIndex((w) => w.id === newTicket.id)
-    );
-    const estimasiMenit =
-      est.sisaWaktuInServiceMenit + antreanDiDepan * est.rataRataDurasiMenit;
-
-    return {
-      ok: true,
-      data: {
-        ticket: newTicket,
-        antreanDiDepan,
-        estimasiMenit,
-        state: nextState,
-      },
-    };
   }
 
-  public cancelCustomerWalkin(
-    walkinId: string,
-    customerId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const state = this.syncAndGetState();
-    const target = state.walkinQueue.find((w) => w.id === walkinId);
-    if (!target || target.customerId !== customerId) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Antrean tidak ditemukan pada akun Anda.',
-      };
-    }
-    if (target.status !== 'Waiting') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Hanya antrean berstatus Waiting yang dapat dibatalkan.',
-      };
-    }
-
-    const opKey = target.kunciHariOperasional || target.tanggal;
-    const quota = this.getQuotaForOperationalDay(state, opKey);
-
-    const nextState = this.writeRaw({
-      ...state,
-      walkinQueue: state.walkinQueue.map((w) =>
-        w.id === walkinId ? { ...w, status: 'Canceled' as const } : w
-      ),
-      quotas: {
-        ...state.quotas,
-        [opKey]: {
-          ...quota,
-          kuotaTerpakai: Math.max(0, quota.kuotaTerpakai - 1),
-        },
-      },
+  public async cancelCustomerWalkin(
+    walkinId: string
+  ): Promise<ServiceResult<void>> {
+    return apiRequest('/api/queue/cancel', {
+      method: 'POST',
+      body: { walkinId },
+      requireAuth: true,
     });
-    return { ok: true, data: nextState };
   }
 
-  // =========================================================================
-  // UC-04: BUAT, RESCHEDULE & BATALKAN BOOKING PELANGGAN
-  // =========================================================================
-  public createBooking(params: {
-    customerId?: string;
+  public async createBooking(params: {
     capsterId: string;
     tanggal: string;
     jamSlot: string;
     selectedServices?: SelectedServiceInput[];
-  }): ServiceResult<{
-    booking: DataBooking;
-    state: BarberDatabaseState;
-  }> {
-    const state = this.syncAndGetState();
-    const customer = params.customerId
-      ? state.customers.find((c) => c.id === params.customerId)
-      : this.getCurrentCustomer(state);
-
-    if (!customer) {
-      return {
-        ok: false,
-        errorCode: 'AUTH_REQUIRED',
-        message: 'Silakan masuk ke akun pelanggan terlebih dahulu.',
-      };
-    }
-
-    const nowMs = Date.now();
-    const todayStr = getWibParts(nowMs).dateStr;
-
-    if (params.tanggal < todayStr) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Tidak dapat memilih tanggal yang sudah lewat.',
-      };
-    }
-
-    const servicesInput: SelectedServiceInput[] =
-      params.selectedServices !== undefined
-        ? params.selectedServices
-        : [{ itemId: 'premium-haircut', qty: 1 }];
-
-    if (servicesInput.length === 0) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Pilih minimal satu layanan sebelum membuat booking.',
-      };
-    }
-
-    const activePromos = this.getActivePromos(state, nowMs);
-    const pricing = calculateServicesPricing(servicesInput, activePromos);
-    if (pricing.lines.length === 0) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Layanan yang dipilih tidak valid.',
-      };
-    }
-
-    const opHours = getOperationalHoursForDate(params.tanggal);
-    const validHours = generateHourSlots(opHours.buka, opHours.tutup);
-    if (!validHours.includes(params.jamSlot)) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: `Jam slot harus dalam jam operasional (${opHours.label}).`,
-      };
-    }
-
-    const coveredSlots = this.getSlotSpanHours(
-      params.jamSlot,
-      pricing.slotsNeeded,
-      validHours
-    );
-    if (!coveredSlots) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: `Durasi layanan (${pricing.durasiTotalMenit} menit / ${
-          pricing.slotsNeeded
-        } slot) melewati jam tutup operasional (${opHours.tutup.replace(
-          ':',
-          '.'
-        )} WIB). Silakan pilih jam mulai lebih awal.`,
-      };
-    }
-
-    const slotStartMs = parseWibEpochMs(params.tanggal, params.jamSlot);
-    if (nowMs >= slotStartMs) {
-      return {
-        ok: false,
-        errorCode: 'SLOT_TAKEN',
-        message: 'Slot jam tersebut sudah terlewat. Silakan pilih slot berikutnya.',
-      };
-    }
-
-    // Cek bentrok dengan walk-in aktif hari ini
-    if (params.tanggal === todayStr) {
-      const shopStatus = getShopOperationalStatus(nowMs);
-      const activeWalkin = state.walkinQueue.find(
-        (w) =>
-          (w.kunciHariOperasional || w.tanggal) ===
-            shopStatus.operationalDayKey &&
-          w.customerId === customer.id &&
-          (w.status === 'Waiting' || w.status === 'In-Service')
-      );
-      if (activeWalkin) {
-        const est = this.getQueueEstimation(state, shopStatus.operationalDayKey);
-        const posIdx = est.waitingList.findIndex(
-          (w) => w.id === activeWalkin.id
-        );
-        const estServiceMs =
-          activeWalkin.status === 'In-Service'
-            ? nowMs
-            : nowMs +
-              (est.sisaWaktuInServiceMenit +
-                Math.max(0, posIdx) * est.rataRataDurasiMenit) *
-                60_000;
-        const slotEndMs = slotStartMs + pricing.slotsNeeded * 60 * 60_000;
-        if (
-          estServiceMs >= slotStartMs - 60 * 60_000 &&
-          estServiceMs < slotEndMs
-        ) {
-          return {
-            ok: false,
-            errorCode: 'SCHEDULE_CONFLICT',
-            message: `Slot pukul ${params.jamSlot} WIB berdekatan dengan perkiraan giliran walk-in aktif Anda (${activeWalkin.nomorAntrean}). Pilih jam lebih akhir atau batalkan walk-in terlebih dahulu.`,
-          };
-        }
-      }
-    }
-
-    const { config, slots } = this.getComputedSlots(
-      state,
-      params.capsterId,
-      params.tanggal
-    );
-
-    if (config.isLibur) {
-      return {
-        ok: false,
-        errorCode: 'CAPSTER_OFF',
-        message:
-          'Capster tidak beroperasi pada tanggal ini. Silakan pilih tanggal lain.',
-      };
-    }
-
-    const spanCheck = this.canStartSlotFitDuration(
-      slots,
-      params.jamSlot,
-      pricing.slotsNeeded
-    );
-    if (!spanCheck.ok) {
-      return {
-        ok: false,
-        errorCode: 'SLOT_TAKEN',
-        message:
-          spanCheck.reason ||
-          'Maaf, slot jam tersebut baru saja terisi atau tidak cukup untuk durasi layanan yang dipilih.',
-      };
-    }
-
-    const compactDate = params.tanggal.replace(/-/g, '');
-    const sameDateCount = state.bookings.filter(
-      (b) => b.tanggal === params.tanggal
-    ).length;
-    const kodeTiket = `BK-${compactDate}-${String(sameDateCount + 1).padStart(
-      3,
-      '0'
-    )}`;
-
-    const newBooking: DataBooking = {
-      id: `bk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      kodeTiket,
-      customerId: customer.id,
-      nama: customer.nama,
-      nomorWhatsApp: customer.nomorWhatsApp,
-      capsterId: params.capsterId,
-      tanggal: params.tanggal,
-      jamSlot: params.jamSlot,
-      status: 'Booked',
-      alasanBatal: null,
-      waktuDibuat: nowMs,
-      layananDipilih: pricing.lines,
-      durasiTotalMenit: pricing.durasiTotalMenit,
-      slotTercakup: coveredSlots,
-      subtotalHarga: pricing.subtotalHarga,
-      potonganMin: pricing.potonganMin,
-      potonganMax: pricing.potonganMax,
-      totalEstimasiMin: pricing.totalEstimasiMin,
-      totalEstimasiMax: pricing.totalEstimasiMax,
-      promoJudul: pricing.promoJudul,
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      bookings: [...state.bookings, newBooking],
+  }): Promise<ServiceResult<{ booking: DataBooking }>> {
+    return apiRequest('/api/booking/create', {
+      method: 'POST',
+      body: params,
+      requireAuth: true,
     });
-
-    return {
-      ok: true,
-      data: {
-        booking: newBooking,
-        state: nextState,
-      },
-    };
   }
 
-  public rescheduleBooking(params: {
+  public async rescheduleBooking(params: {
     bookingId: string;
-    customerId: string;
     newCapsterId: string;
     newTanggal: string;
     newJamSlot: string;
-  }): ServiceResult<{ booking: DataBooking; state: BarberDatabaseState }> {
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const existing = state.bookings.find((b) => b.id === params.bookingId);
-
-    if (!existing || existing.customerId !== params.customerId) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Booking tidak ditemukan pada akun Anda.',
-      };
-    }
-
-    if (existing.status !== 'Booked') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Hanya booking berstatus Booked yang dapat diubah jadwalnya.',
-      };
-    }
-
-    const oldSlotMs = parseWibEpochMs(existing.tanggal, existing.jamSlot);
-    if (nowMs > oldSlotMs - RESCHEDULE_MIN_LEAD_MINUTES * 60_000) {
-      return {
-        ok: false,
-        errorCode: 'RESCHEDULE_TOO_LATE',
-        message:
-          'Ubah jadwal hanya diperbolehkan minimal 60 menit sebelum jam slot dimulai.',
-      };
-    }
-
-    const slotsNeeded = existing.durasiTotalMenit
-      ? Math.max(1, Math.ceil(existing.durasiTotalMenit / 60))
-      : existing.slotTercakup?.length || 1;
-
-    const opHours = getOperationalHoursForDate(params.newTanggal);
-    const validHours = generateHourSlots(opHours.buka, opHours.tutup);
-    const coveredSlots = this.getSlotSpanHours(
-      params.newJamSlot,
-      slotsNeeded,
-      validHours
-    );
-    if (!coveredSlots) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: `Durasi booking (${slotsNeeded} slot) melewati jam tutup toko (${opHours.tutup.replace(
-          ':',
-          '.'
-        )} WIB).`,
-      };
-    }
-
-    const { config, slots } = this.getComputedSlots(
-      state,
-      params.newCapsterId,
-      params.newTanggal,
-      existing.id
-    );
-    if (config.isLibur) {
-      return {
-        ok: false,
-        errorCode: 'CAPSTER_OFF',
-        message: 'Capster tidak beroperasi pada tanggal yang dipilih.',
-      };
-    }
-
-    const spanCheck = this.canStartSlotFitDuration(
-      slots,
-      params.newJamSlot,
-      slotsNeeded
-    );
-    if (!spanCheck.ok) {
-      return {
-        ok: false,
-        errorCode: 'SLOT_TAKEN',
-        message:
-          spanCheck.reason ||
-          'Slot tujuan baru saja terisi atau tidak tersedia. Silakan pilih slot hijau lainnya.',
-      };
-    }
-
-    const updatedBooking: DataBooking = {
-      ...existing,
-      capsterId: params.newCapsterId,
-      tanggal: params.newTanggal,
-      jamSlot: params.newJamSlot,
-      slotTercakup: coveredSlots,
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      bookings: state.bookings.map((b) =>
-        b.id === existing.id ? updatedBooking : b
-      ),
+  }): Promise<ServiceResult<{ booking: DataBooking }>> {
+    return apiRequest('/api/booking/reschedule', {
+      method: 'POST',
+      body: params,
+      requireAuth: true,
     });
-
-    return {
-      ok: true,
-      data: { booking: updatedBooking, state: nextState },
-    };
   }
 
-  public cancelCustomerBooking(
-    bookingId: string,
-    customerId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const state = this.syncAndGetState();
-    const target = state.bookings.find((b) => b.id === bookingId);
-    if (!target || target.customerId !== customerId) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Booking tidak ditemukan pada akun Anda.',
-      };
-    }
-    if (target.status !== 'Booked') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Hanya booking berstatus Booked yang dapat dibatalkan.',
-      };
-    }
-    const nextState = this.writeRaw({
-      ...state,
-      bookings: state.bookings.map((b) =>
-        b.id === bookingId
-          ? {
-              ...b,
-              status: 'Canceled' as const,
-              alasanBatal: 'manual' as const,
-              catatanBatal: 'Dibatalkan oleh pelanggan',
-            }
-          : b
-      ),
+  public async cancelCustomerBooking(
+    bookingId: string
+  ): Promise<ServiceResult<void>> {
+    return apiRequest('/api/booking/cancel', {
+      method: 'POST',
+      body: { bookingId },
+      requireAuth: true,
     });
-    return { ok: true, data: nextState };
   }
 
   // =========================================================================
-  // UC-05: AKSI KHUSUS CAPSTER (DILINDUNGI ROLE GUARD)
+  // AKSI CAPSTER (VERIFIKASI ROLE + SESSION ID SERVER-SIDE)
   // =========================================================================
 
-  public callWalkin(
-    walkinId: string,
-    capsterId?: string
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const target = state.walkinQueue.find((w) => w.id === walkinId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Antrean tidak ditemukan.',
-      };
-    }
-    if (target.status !== 'Waiting') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Hanya antrean berstatus Waiting yang dapat dipanggil.',
-      };
-    }
-
-    const updated = state.walkinQueue.map((w) =>
-      w.id === walkinId
-        ? {
-            ...w,
-            status: 'In-Service' as const,
-            capsterId: capsterId || auth.data!.id,
-            waktuMulai: nowMs,
-          }
-        : w
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      walkinQueue: updated,
+  public async executeCapsterAction(
+    payload: Record<string, unknown>
+  ): Promise<ServiceResult<void>> {
+    return apiRequest('/api/capster/action', {
+      method: 'POST',
+      body: payload,
+      includeCapsterSession: true,
+      requireAuth: true,
     });
-    return { ok: true, data: nextState };
+  }
+
+  public callWalkin(walkinId: string, capsterId?: string) {
+    return this.executeCapsterAction({
+      action: 'callWalkin',
+      walkinId,
+      capsterId,
+    });
   }
 
   public completeWalkin(
     walkinId: string,
-    overrideDurationMinutes?: number
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
+    options?: {
+      overrideDurationMinutes?: number;
+      selectedServices?: SelectedServiceInput[];
+      hargaFinal?: number;
     }
-
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const target = state.walkinQueue.find((w) => w.id === walkinId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Antrean tidak ditemukan.',
-      };
-    }
-    if (target.status !== 'In-Service') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Layanan harus berstatus In-Service sebelum diselesaikan.',
-      };
-    }
-
-    const elapsedMin = target.waktuMulai
-      ? Math.max(1, Math.round((nowMs - target.waktuMulai) / 60_000))
-      : DEFAULT_DURATION_MINUTES;
-    const durasiAktual =
-      typeof overrideDurationMinutes === 'number' && overrideDurationMinutes > 0
-        ? Math.round(overrideDurationMinutes)
-        : elapsedMin;
-
-    const updated = state.walkinQueue.map((w) =>
-      w.id === walkinId
-        ? {
-            ...w,
-            status: 'Selesai' as const,
-            waktuSelesai: nowMs,
-            durasiAktual,
-          }
-        : w
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      walkinQueue: updated,
+  ) {
+    return this.executeCapsterAction({
+      action: 'completeWalkin',
+      walkinId,
+      overrideDurationMinutes: options?.overrideDurationMinutes,
+      selectedServices: options?.selectedServices,
+      hargaFinal: options?.hargaFinal,
     });
-    return { ok: true, data: nextState };
   }
 
-  public cancelWalkin(walkinId: string): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const target = state.walkinQueue.find((w) => w.id === walkinId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Antrean tidak ditemukan.',
-      };
-    }
-    const updated = state.walkinQueue.map((w) =>
-      w.id === walkinId && w.status === 'Waiting'
-        ? { ...w, status: 'Canceled' as const }
-        : w
-    );
-    const nextState = this.writeRaw({ ...state, walkinQueue: updated });
-    return { ok: true, data: nextState };
+  public cancelWalkin(walkinId: string) {
+    return this.executeCapsterAction({
+      action: 'cancelWalkin',
+      walkinId,
+    });
   }
 
-  public startBookingService(
-    bookingId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const target = state.bookings.find((b) => b.id === bookingId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Booking tidak ditemukan.',
-      };
-    }
-    if (target.status !== 'Booked') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Booking harus berstatus Booked untuk diproses.',
-      };
-    }
-
-    const updated = state.bookings.map((b) =>
-      b.id === bookingId
-        ? {
-            ...b,
-            status: 'In-Service' as const,
-            waktuMulai: nowMs,
-          }
-        : b
-    );
-    const nextState = this.writeRaw({ ...state, bookings: updated });
-    return { ok: true, data: nextState };
+  public startBookingService(bookingId: string) {
+    return this.executeCapsterAction({
+      action: 'startBooking',
+      bookingId,
+    });
   }
 
   public completeBooking(
     bookingId: string,
-    overrideDurationMinutes?: number
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
+    options?: {
+      overrideDurationMinutes?: number;
+      hargaFinal?: number;
+      diskonFinalPersen?: number;
     }
-
-    const state = this.syncAndGetState();
-    const nowMs = Date.now();
-    const target = state.bookings.find((b) => b.id === bookingId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Booking tidak ditemukan.',
-      };
-    }
-    if (target.status !== 'In-Service') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Booking harus berstatus In-Service sebelum diselesaikan.',
-      };
-    }
-
-    const elapsedMin = target.waktuMulai
-      ? Math.max(1, Math.round((nowMs - target.waktuMulai) / 60_000))
-      : DEFAULT_DURATION_MINUTES;
-    const durasiAktual =
-      typeof overrideDurationMinutes === 'number' && overrideDurationMinutes > 0
-        ? Math.round(overrideDurationMinutes)
-        : elapsedMin;
-
-    const updated = state.bookings.map((b) =>
-      b.id === bookingId
-        ? {
-            ...b,
-            status: 'Selesai' as const,
-            waktuSelesai: nowMs,
-            durasiAktual,
-          }
-        : b
-    );
-    const nextState = this.writeRaw({ ...state, bookings: updated });
-    return { ok: true, data: nextState };
-  }
-
-  public cancelBookingManual(
-    bookingId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const target = state.bookings.find((b) => b.id === bookingId);
-    if (!target) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Booking tidak ditemukan.',
-      };
-    }
-    if (target.status !== 'Booked') {
-      return {
-        ok: false,
-        errorCode: 'INVALID_STATE',
-        message: 'Hanya booking aktif yang dapat dibatalkan.',
-      };
-    }
-    const updated = state.bookings.map((b) =>
-      b.id === bookingId
-        ? {
-            ...b,
-            status: 'Canceled' as const,
-            alasanBatal: 'manual' as const,
-            catatanBatal: 'Dibatalkan oleh capster (terlambat > 15 menit)',
-          }
-        : b
-    );
-    const nextState = this.writeRaw({ ...state, bookings: updated });
-    return { ok: true, data: nextState };
-  }
-
-  public updateDailyQuota(
-    operationalDayKey: string,
-    kuotaMaksimal: number
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const current = this.getQuotaForOperationalDay(state, operationalDayKey);
-    const safeMax = Math.max(0, Math.min(200, Math.round(kuotaMaksimal)));
-    const nextState = this.writeRaw({
-      ...state,
-      quotas: {
-        ...state.quotas,
-        [operationalDayKey]: {
-          ...current,
-          kuotaMaksimal: safeMax,
-        },
-      },
+  ) {
+    return this.executeCapsterAction({
+      action: 'completeBooking',
+      bookingId,
+      overrideDurationMinutes: options?.overrideDurationMinutes,
+      hargaFinal: options?.hargaFinal,
+      diskonFinalPersen: options?.diskonFinalPersen,
     });
-    return { ok: true, data: nextState };
   }
 
-  /**
-   * Capster mengatur libur/izin satu hari penuh.
-   * Jika ada booking aktif di tanggal tersebut dan forceCancelConflicts !== true,
-   * mengembalikan BOOKING_CONFLICT agar capster membatalkannya secara eksplisit.
-   */
+  public cancelBookingManual(bookingId: string) {
+    return this.executeCapsterAction({
+      action: 'cancelBookingManual',
+      bookingId,
+    });
+  }
+
+  public updateDailyQuota(operationalDayKey: string, maxQuota: number) {
+    return this.executeCapsterAction({
+      action: 'updateDailyQuota',
+      operationalDayKey,
+      maxQuota,
+    });
+  }
+
   public setCapsterDayOff(params: {
     capsterId: string;
     tanggal: string;
     isLibur: boolean;
     alasanLibur?: string;
     forceCancelConflicts?: boolean;
-  }): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const todayStr = getWibParts(Date.now()).dateStr;
-    if (params.tanggal < todayStr) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Tanggal yang sudah lewat tidak dapat diubah.',
-      };
-    }
-
-    const conflicts = params.isLibur
-      ? state.bookings.filter(
-          (b) =>
-            b.capsterId === params.capsterId &&
-            b.tanggal === params.tanggal &&
-            (b.status === 'Booked' || b.status === 'In-Service')
-        )
-      : [];
-
-    if (conflicts.length > 0 && !params.forceCancelConflicts) {
-      return {
-        ok: false,
-        errorCode: 'BOOKING_CONFLICT',
-        conflictBookings: conflicts,
-        message: `Terdapat ${conflicts.length} booking pelanggan aktif pada tanggal ini. Batalkan booking tersebut secara eksplisit sebelum menandai hari libur.`,
-      };
-    }
-
-    const conflictIds = new Set(conflicts.map((c) => c.id));
-    const nextBookings =
-      conflicts.length > 0
-        ? state.bookings.map((b) =>
-            conflictIds.has(b.id)
-              ? {
-                  ...b,
-                  status: 'Canceled' as const,
-                  alasanBatal: 'capster_tidak_tersedia' as const,
-                  catatanBatal:
-                    params.alasanLibur ||
-                    'Capster menandai libur/izin pada tanggal ini',
-                }
-              : b
-          )
-        : state.bookings;
-
-    const existing = this.getScheduleConfig(
-      state,
-      params.capsterId,
-      params.tanggal
-    );
-    const key = `${params.capsterId}_${params.tanggal}`;
-
-    const nextSchedule: DataJadwalSlotCapster = {
-      ...existing,
-      isLibur: params.isLibur,
-      alasanLibur: params.isLibur
-        ? params.alasanLibur?.trim() || 'Libur / Izin Capster'
-        : undefined,
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      bookings: nextBookings,
-      schedules: {
-        ...state.schedules,
-        [key]: nextSchedule,
-      },
+  }) {
+    return this.executeCapsterAction({
+      action: 'setCapsterDayOff',
+      ...params,
     });
-    return { ok: true, data: nextState };
   }
 
-  /**
-   * Capster menandai slot jam secara manual:
-   * 'tersedia' (hapus override) | 'tidak_tersedia' | 'terisi_manual'
-   * Jika ada booking pelanggan di slot tersebut dan hendak ditandai tidak tersedia / terisi manual,
-   * kembalikan BOOKING_CONFLICT kecuali forceCancelConflict = true.
-   */
   public setCapsterSlotManual(params: {
     capsterId: string;
     tanggal: string;
@@ -2139,182 +1897,11 @@ class BarberLocalStorageService {
     mode: 'tersedia' | 'tidak_tersedia' | 'terisi_manual';
     catatan?: string;
     forceCancelConflict?: boolean;
-  }): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const todayStr = getWibParts(Date.now()).dateStr;
-    if (params.tanggal < todayStr) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Tanggal yang sudah lewat tidak dapat diubah.',
-      };
-    }
-
-    const activeBooking = state.bookings.find(
-      (b) =>
-        b.capsterId === params.capsterId &&
-        b.tanggal === params.tanggal &&
-        (b.status === 'Booked' || b.status === 'In-Service') &&
-        this.getBookingCoveredSlots(b).includes(params.jam)
-    );
-
-    if (
-      activeBooking &&
-      params.mode !== 'tersedia' &&
-      !params.forceCancelConflict
-    ) {
-      return {
-        ok: false,
-        errorCode: 'BOOKING_CONFLICT',
-        conflictBookings: [activeBooking],
-        message: `Slot ${params.jam} WIB sudah dibooking oleh ${activeBooking.nama} (${activeBooking.kodeTiket}). Konfirmasi pembatalan booking ini sebelum mengubah status slot.`,
-      };
-    }
-
-    const nextBookings =
-      activeBooking && params.forceCancelConflict
-        ? state.bookings.map((b) =>
-            b.id === activeBooking.id
-              ? {
-                  ...b,
-                  status: 'Canceled' as const,
-                  alasanBatal: 'capster_tidak_tersedia' as const,
-                  catatanBatal:
-                    params.mode === 'tidak_tersedia'
-                      ? params.catatan || 'Slot ditandai tidak tersedia oleh capster'
-                      : 'Slot dialihkan oleh capster',
-                }
-              : b
-          )
-        : state.bookings;
-
-    const existing = this.getScheduleConfig(
-      state,
-      params.capsterId,
-      params.tanggal
-    );
-    const key = `${params.capsterId}_${params.tanggal}`;
-    const nextManualSlots: Record<string, ManualSlotEntry> = {
-      ...existing.manualSlots,
-    };
-
-    if (params.mode === 'tersedia') {
-      delete nextManualSlots[params.jam];
-    } else {
-      nextManualSlots[params.jam] = {
-        tipe: params.mode,
-        catatan: params.catatan?.trim() || undefined,
-      };
-    }
-
-    const nextState = this.writeRaw({
-      ...state,
-      bookings: nextBookings,
-      schedules: {
-        ...state.schedules,
-        [key]: {
-          ...existing,
-          manualSlots: nextManualSlots,
-        },
-      },
+  }) {
+    return this.executeCapsterAction({
+      action: 'setCapsterSlotManual',
+      ...params,
     });
-    return { ok: true, data: nextState };
-  }
-
-  // =========================================================================
-  // MANAJEMEN PROMO (PELANGGAN READ-ONLY, MUTASI KHUSUS CAPSTER)
-  // =========================================================================
-
-  public getActivePromos(
-    state?: BarberDatabaseState,
-    nowMs: number = Date.now()
-  ): Promo[] {
-    const current = state || this.readRaw();
-    return (current.promos || []).filter((p) => isPromoActiveNow(p, nowMs));
-  }
-
-  private validatePromoPayload(params: {
-    judul: string;
-    deskripsi: string;
-    layananId: string[];
-    diskonMin: number;
-    diskonMax: number;
-    berlakuDari?: string;
-    berlakuSampai?: string;
-  }): ServiceResult<{
-    judul: string;
-    deskripsi: string;
-    layananId: string[];
-    diskonMin: number;
-    diskonMax: number;
-    berlakuDari?: string;
-    berlakuSampai?: string;
-  }> {
-    const judul = params.judul.trim();
-    if (judul.length < 3) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Judul promo wajib diisi minimal 3 karakter.',
-      };
-    }
-
-    const validIds = Array.from(
-      new Set(params.layananId.filter((id) => Boolean(findServiceItemById(id))))
-    );
-    if (validIds.length === 0) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Pilih minimal satu layanan yang mendapat promo.',
-      };
-    }
-
-    const minVal = Math.round(Number(params.diskonMin));
-    const maxVal = Math.round(Number(params.diskonMax));
-    if (
-      Number.isNaN(minVal) ||
-      Number.isNaN(maxVal) ||
-      minVal < 0 ||
-      maxVal > 100 ||
-      minVal > maxVal
-    ) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message:
-          'Persentase diskon harus berada di antara 0–100% dan diskon minimal tidak boleh melebihi diskon maksimal.',
-      };
-    }
-
-    const dari = params.berlakuDari?.trim() || undefined;
-    const sampai = params.berlakuSampai?.trim() || undefined;
-    if (dari && sampai && dari > sampai) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message:
-          'Tanggal mulai promo tidak boleh lebih akhir dari tanggal berakhir.',
-      };
-    }
-
-    return {
-      ok: true,
-      data: {
-        judul,
-        deskripsi: params.deskripsi.trim(),
-        layananId: validIds,
-        diskonMin: minVal,
-        diskonMax: maxVal,
-        berlakuDari: dari,
-        berlakuSampai: sampai,
-      },
-    };
   }
 
   public createPromo(params: {
@@ -2326,31 +1913,11 @@ class BarberLocalStorageService {
     aktif: boolean;
     berlakuDari?: string;
     berlakuSampai?: string;
-  }): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const valid = this.validatePromoPayload(params);
-    if (!valid.ok || !valid.data) {
-      return { ok: false, errorCode: valid.errorCode, message: valid.message };
-    }
-
-    const state = this.syncAndGetState();
-    const newPromo: Promo = {
-      id: `promo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ...valid.data,
-      aktif: Boolean(params.aktif),
-      diperbaruiOleh: auth.data.nama,
-      diperbaruiPada: Date.now(),
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      promos: [newPromo, ...(state.promos || [])],
+  }) {
+    return this.executeCapsterAction({
+      action: 'createPromo',
+      ...params,
     });
-    return { ok: true, data: nextState };
   }
 
   public updatePromo(
@@ -2365,179 +1932,97 @@ class BarberLocalStorageService {
       berlakuDari?: string;
       berlakuSampai?: string;
     }
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const valid = this.validatePromoPayload(params);
-    if (!valid.ok || !valid.data) {
-      return { ok: false, errorCode: valid.errorCode, message: valid.message };
-    }
-
-    const state = this.syncAndGetState();
-    const exists = (state.promos || []).some((p) => p.id === promoId);
-    if (!exists) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Promo tidak ditemukan.',
-      };
-    }
-
-    const nextPromos = (state.promos || []).map((p) =>
-      p.id === promoId
-        ? {
-            ...p,
-            ...valid.data!,
-            aktif: Boolean(params.aktif),
-            diperbaruiOleh: auth.data!.nama,
-            diperbaruiPada: Date.now(),
-          }
-        : p
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      promos: nextPromos,
+  ) {
+    return this.executeCapsterAction({
+      action: 'updatePromo',
+      promoId,
+      ...params,
     });
-    return { ok: true, data: nextState };
   }
 
-  public togglePromoActive(
-    promoId: string
-  ): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const exists = (state.promos || []).some((p) => p.id === promoId);
-    if (!exists) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Promo tidak ditemukan.',
-      };
-    }
-
-    const nextPromos = (state.promos || []).map((p) =>
-      p.id === promoId
-        ? {
-            ...p,
-            aktif: !p.aktif,
-            diperbaruiOleh: auth.data!.nama,
-            diperbaruiPada: Date.now(),
-          }
-        : p
-    );
-
-    const nextState = this.writeRaw({
-      ...state,
-      promos: nextPromos,
+  public togglePromoActive(promoId: string) {
+    return this.executeCapsterAction({
+      action: 'togglePromoActive',
+      promoId,
     });
-    return { ok: true, data: nextState };
   }
 
-  public deletePromo(promoId: string): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const state = this.syncAndGetState();
-    const exists = (state.promos || []).some((p) => p.id === promoId);
-    if (!exists) {
-      return {
-        ok: false,
-        errorCode: 'NOT_FOUND',
-        message: 'Promo tidak ditemukan.',
-      };
-    }
-
-    const nextState = this.writeRaw({
-      ...state,
-      promos: (state.promos || []).filter((p) => p.id !== promoId),
+  public deletePromo(promoId: string) {
+    return this.executeCapsterAction({
+      action: 'deletePromo',
+      promoId,
     });
-    return { ok: true, data: nextState };
   }
-
-  // =========================================================================
-  // PROFIL & ABOUT CAPSTER (KHUSUS CAPSTER)
-  // =========================================================================
 
   public updateCapsterProfile(params: {
     pengalaman: string;
     nomorWhatsApp: string;
     instagramCapster: string;
     instagramBarbershop: string;
-  }): ServiceResult<BarberDatabaseState> {
-    const auth = this.requireCapsterRole();
-    if (!auth.ok || !auth.data) {
-      return { ok: false, errorCode: auth.errorCode, message: auth.message };
-    }
-
-    const pengalamanTrim = params.pengalaman.trim();
-    if (pengalamanTrim.length < 5) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: 'Teks pengalaman capster wajib diisi minimal 5 karakter.',
-      };
-    }
-
-    const waCheck = validateIndonesianWhatsApp(params.nomorWhatsApp);
-    if (!waCheck.valid) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: waCheck.error,
-      };
-    }
-
-    const igCapsterCheck = validateInstagramHandle(
-      params.instagramCapster,
-      'Instagram Capster'
-    );
-    if (!igCapsterCheck.valid) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: igCapsterCheck.error,
-      };
-    }
-
-    const igShopCheck = validateInstagramHandle(
-      params.instagramBarbershop,
-      'Instagram Barbershop'
-    );
-    if (!igShopCheck.valid) {
-      return {
-        ok: false,
-        errorCode: 'VALIDATION_ERROR',
-        message: igShopCheck.error,
-      };
-    }
-
-    const state = this.syncAndGetState();
-    const nextProfile: CapsterProfile = {
-      ...getInitialCapsterProfile(),
-      ...(state.capsterProfile || {}),
-      pengalaman: pengalamanTrim,
-      nomorWhatsApp: normalizeWaToLocal08(waCheck.normalized),
-      instagramCapster: igCapsterCheck.cleaned,
-      instagramBarbershop: igShopCheck.cleaned,
-      diperbaruiPada: Date.now(),
-    };
-
-    const nextState = this.writeRaw({
-      ...state,
-      capsterProfile: nextProfile,
+  }) {
+    return this.executeCapsterAction({
+      action: 'updateCapsterProfile',
+      ...params,
     });
-    return { ok: true, data: nextState };
+  }
+
+  // =========================================================================
+  // SPREADSHEET KEUANGAN & PELANGGAN (KHUSUS CAPSTER)
+  // =========================================================================
+
+  public async fetchCapsterSpreadsheet(params?: {
+    tanggal?: string;
+    search?: string;
+  }): Promise<CapsterSheetResponse> {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        ok: false,
+        message: 'Koneksi terputus. Tidak dapat memuat data Google Sheets.',
+      };
+    }
+
+    const token = await getCurrentIdToken();
+    if (!token) {
+      return {
+        ok: false,
+        message: 'Sesi capster belum aktif.',
+      };
+    }
+
+    const queryParams = new URLSearchParams();
+    if (params?.tanggal) queryParams.set('tanggal', params.tanggal);
+    if (params?.search) queryParams.set('search', params.search);
+    const qs = queryParams.toString();
+    const url = qs ? `/api/capster/sheet?${qs}` : '/api/capster/sheet';
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    const sessId = getExistingCapsterSessionId();
+    if (sessId) headers['x-capster-session-id'] = sessId;
+
+    try {
+      const res = await fetch(url, { headers, cache: 'no-store' });
+      const json = (await res.json()) as CapsterSheetResponse;
+      return json;
+    } catch {
+      return {
+        ok: false,
+        message: 'Gagal mengambil data Google Spreadsheet.',
+      };
+    }
+  }
+
+  public async retryCapsterSpreadsheetSync(): Promise<
+    ServiceResult<{ attempted: number; succeeded: number; failed: number }>
+  > {
+    return apiRequest('/api/capster/sheet/retry', {
+      method: 'POST',
+      body: {},
+      includeCapsterSession: true,
+      requireAuth: true,
+    });
   }
 }
 
-export const barberService = new BarberLocalStorageService();
+export const barberService = new BarberFirebaseService();

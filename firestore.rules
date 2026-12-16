@@ -1,0 +1,242 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Safety net: tolak semua akses yang tidak diizinkan secara eksplisit
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isCapster() {
+      return isSignedIn() && request.auth.token.role == 'capster';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCustomerPayload(data, uid) {
+      return data.keys().hasAll(['id', 'nama', 'nomorWhatsApp', 'dibuatPada']) &&
+        data.keys().hasOnly([
+          'id',
+          'nama',
+          'nomorWhatsApp',
+          'email',
+          'capsterFavoritId',
+          'dibuatPada',
+          'totalKunjungan'
+        ]) &&
+        data.id is string &&
+        data.id == uid &&
+        data.nama is string &&
+        data.nama.size() >= 3 &&
+        data.nama.size() <= 120 &&
+        data.nomorWhatsApp is string &&
+        data.nomorWhatsApp.matches('^628[0-9]{8,12}$') &&
+        data.dibuatPada is number &&
+        (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160)) &&
+        (!('capsterFavoritId' in data) || data.capsterFavoritId == null || (data.capsterFavoritId is string && data.capsterFavoritId.size() <= 64)) &&
+        (!('totalKunjungan' in data) || (data.totalKunjungan is number && data.totalKunjungan >= 0));
+    }
+
+    function isValidSchedulePayload(data) {
+      return data.keys().hasAll(['capsterId', 'tanggal', 'jamKerja', 'isLibur', 'manualSlots']) &&
+        data.keys().hasOnly(['capsterId', 'tanggal', 'jamKerja', 'isLibur', 'alasanLibur', 'manualSlots']) &&
+        data.capsterId is string && data.capsterId.size() >= 1 && data.capsterId.size() <= 64 &&
+        data.tanggal is string && data.tanggal.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.jamKerja is map &&
+        data.isLibur is bool &&
+        (!('alasanLibur' in data) || data.alasanLibur == null || (data.alasanLibur is string && data.alasanLibur.size() <= 200)) &&
+        data.manualSlots is map;
+    }
+
+    function isValidPromoPayload(data) {
+      return data.keys().hasAll([
+          'id',
+          'judul',
+          'deskripsi',
+          'layananId',
+          'diskonMin',
+          'diskonMax',
+          'aktif',
+          'diperbaruiOleh',
+          'diperbaruiPada'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'judul',
+          'deskripsi',
+          'layananId',
+          'diskonMin',
+          'diskonMax',
+          'aktif',
+          'berlakuDari',
+          'berlakuSampai',
+          'diperbaruiOleh',
+          'diperbaruiPada'
+        ]) &&
+        data.id is string && data.id.size() >= 2 && data.id.size() <= 128 &&
+        data.judul is string && data.judul.size() >= 3 && data.judul.size() <= 120 &&
+        data.deskripsi is string && data.deskripsi.size() <= 500 &&
+        data.layananId is list && data.layananId.size() >= 1 && data.layananId.size() <= 30 &&
+        data.layananId[0] is string &&
+        data.diskonMin is number && data.diskonMin >= 0 && data.diskonMin <= 100 &&
+        data.diskonMax is number && data.diskonMax >= data.diskonMin && data.diskonMax <= 100 &&
+        data.aktif is bool &&
+        (!('berlakuDari' in data) || data.berlakuDari == null || (data.berlakuDari is string && data.berlakuDari.size() <= 10)) &&
+        (!('berlakuSampai' in data) || data.berlakuSampai == null || (data.berlakuSampai is string && data.berlakuSampai.size() <= 10)) &&
+        data.diperbaruiOleh is string && data.diperbaruiOleh.size() >= 1 && data.diperbaruiOleh.size() <= 80 &&
+        data.diperbaruiPada is number;
+    }
+
+    function isValidCapsterProfilePayload(data) {
+      return data.keys().hasAll([
+          'capsterId',
+          'nama',
+          'gelar',
+          'pengalaman',
+          'nomorWhatsApp',
+          'instagramCapster',
+          'instagramBarbershop',
+          'diperbaruiPada'
+        ]) &&
+        data.keys().hasOnly([
+          'capsterId',
+          'nama',
+          'gelar',
+          'pengalaman',
+          'nomorWhatsApp',
+          'instagramCapster',
+          'instagramBarbershop',
+          'diperbaruiPada'
+        ]) &&
+        data.capsterId is string && data.capsterId.size() >= 1 && data.capsterId.size() <= 64 &&
+        data.nama is string && data.nama.size() >= 1 && data.nama.size() <= 80 &&
+        data.gelar is string && data.gelar.size() >= 1 && data.gelar.size() <= 80 &&
+        data.pengalaman is string && data.pengalaman.size() >= 5 && data.pengalaman.size() <= 400 &&
+        data.nomorWhatsApp is string && data.nomorWhatsApp.size() >= 10 && data.nomorWhatsApp.size() <= 20 &&
+        data.instagramCapster is string && data.instagramCapster.size() >= 1 && data.instagramCapster.size() <= 40 &&
+        data.instagramBarbershop is string && data.instagramBarbershop.size() >= 1 && data.instagramBarbershop.size() <= 40 &&
+        data.diperbaruiPada is number;
+    }
+
+    // Uji koneksi SDK klien
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Konfigurasi operasional publik (baca publik/pelanggan, tulis hanya capster)
+    match /config/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if true;
+      allow create, update: if isValidId(docId) && isCapster();
+      allow delete: if false;
+    }
+
+    // Sesi kuota walk-in harian (baca publik/pelanggan, tulis hanya lewat transaksi server Admin SDK)
+    match /queueSessions/{sessionKey} {
+      allow get: if isValidId(sessionKey);
+      allow list: if true;
+      allow write: if false;
+    }
+
+    // Antrean publik tanpa PII (baca publik/pelanggan, tulis hanya lewat server Admin SDK)
+    match /queuePublic/{queueId} {
+      allow get: if isValidId(queueId);
+      allow list: if true;
+      allow write: if false;
+    }
+
+    // Antrean privat dengan PII (hanya pemilik atau capster; tulis hanya lewat server Admin SDK)
+    match /queuePrivate/{queueId} {
+      allow get: if isValidId(queueId) && (isCapster() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isCapster() || (isSignedIn() && existing().customerId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Slot booking publik tanpa PII (baca publik/pelanggan, tulis hanya lewat server Admin SDK)
+    match /bookingsPublic/{bookingId} {
+      allow get: if isValidId(bookingId);
+      allow list: if true;
+      allow write: if false;
+    }
+
+    // Detail booking privat dengan PII (hanya pemilik atau capster; tulis hanya lewat server Admin SDK)
+    match /bookingsPrivate/{bookingId} {
+      allow get: if isValidId(bookingId) && (isCapster() || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if isCapster() || (isSignedIn() && existing().customerId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Pengunci slot booking atomik (khusus server Admin SDK)
+    match /slotLocks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // Jadwal capster & hari libur
+    match /schedules/{scheduleId} {
+      allow get: if isValidId(scheduleId);
+      allow list: if true;
+      allow create, update: if isValidId(scheduleId) && isCapster() && isValidSchedulePayload(incoming());
+      allow delete: if isValidId(scheduleId) && isCapster();
+    }
+
+    // Promo layanan
+    match /promos/{promoId} {
+      allow get: if isValidId(promoId);
+      allow list: if true;
+      allow create, update: if isValidId(promoId) && isCapster() && isValidPromoPayload(incoming());
+      allow delete: if isValidId(promoId) && isCapster();
+    }
+
+    // Profil publik capster
+    match /capsterProfile/{capsterId} {
+      allow get: if isValidId(capsterId);
+      allow list: if true;
+      allow create, update: if isValidId(capsterId) && isCapster() && isValidCapsterProfilePayload(incoming());
+      allow delete: if false;
+    }
+
+    // Akun privat pelanggan (hanya pemilik sendiri atau capster; tanpa field role)
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && (isCapster() || (isSignedIn() && request.auth.uid == customerId));
+      allow list: if isCapster() || (isSignedIn() && existing().id == request.auth.uid);
+      allow create: if isValidId(customerId) &&
+        isSignedIn() &&
+        request.auth.uid == customerId &&
+        !isCapster() &&
+        isValidCustomerPayload(incoming(), customerId);
+      allow update: if isValidId(customerId) &&
+        isSignedIn() &&
+        request.auth.uid == customerId &&
+        isValidCustomerPayload(incoming(), customerId) &&
+        incoming().id == existing().id &&
+        incoming().nomorWhatsApp == existing().nomorWhatsApp &&
+        incoming().dibuatPada == existing().dibuatPada &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['nama', 'email', 'capsterFavoritId']);
+      allow delete: if isValidId(customerId) && isSignedIn() && request.auth.uid == customerId;
+    }
+
+    // Dokumen penanda capster & sesi tunggal capster (hanya server Admin SDK)
+    match /capsters/{capsterUid} {
+      allow read, write: if false;
+    }
+
+    match /capsterSessions/{capsterId} {
+      allow read, write: if false;
+    }
+  }
+}

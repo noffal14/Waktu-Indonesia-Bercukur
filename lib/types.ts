@@ -22,6 +22,10 @@ export type CancelReason =
 
 export type SessionRole = 'pelanggan' | 'capster' | null;
 
+export type ConnectionStatus = 'terhubung' | 'menghubungkan' | 'offline';
+
+export type SheetSyncStatus = 'pending' | 'synced' | 'failed';
+
 export type AppView =
   | 'beranda'
   | 'antrean'
@@ -83,7 +87,7 @@ export interface Capster {
   spesialisasi: string;
   pengalaman: string;
   username: string;
-  passwordHash: string;
+  passwordHash?: string;
   fotoKey: 'hasan';
 }
 
@@ -93,9 +97,10 @@ export interface Customer {
   nama: string;
   nomorWhatsApp: string; // Dinormalisasi ke format 628xx
   email?: string;
-  passwordHash: string;
+  passwordHash?: string;
   capsterFavoritId?: string;
   dibuatPada: number; // Epoch ms
+  totalKunjungan?: number;
 }
 
 export type DataAkunPelanggan = Customer;
@@ -115,6 +120,11 @@ export interface DataAntreanWalkin {
   waktuMulai?: number; // Epoch ms
   waktuSelesai?: number; // Epoch ms
   durasiAktual?: number; // Menit
+  layananRingkas?: string;
+  hargaFinal?: number;
+  sheetSyncStatus?: SheetSyncStatus;
+  sheetRowRef?: string;
+  sheetSyncError?: string;
 }
 
 // D2 DataKuotaAntrean
@@ -173,7 +183,6 @@ export interface DataBooking {
   waktuMulai?: number;
   waktuSelesai?: number;
   durasiAktual?: number; // Menit
-  // Informasi layanan, durasi multi-slot & estimasi harga (opsional untuk kompatibilitas mundur)
   layananDipilih?: BookedServiceLine[];
   durasiTotalMenit?: number;
   slotTercakup?: string[];
@@ -183,12 +192,34 @@ export interface DataBooking {
   totalEstimasiMin?: number;
   totalEstimasiMax?: number;
   promoJudul?: string[];
+  hargaFinal?: number;
+  diskonFinalPersen?: number;
+  sheetSyncStatus?: SheetSyncStatus;
+  sheetRowRef?: string;
+  sheetSyncError?: string;
+}
+
+export interface OperationalConfigDoc {
+  kuotaHarianDefault: number;
+  weekdayBuka: string;
+  weekdayTutup: string;
+  weekendBuka: string;
+  weekendTutup: string;
+  updatedAt: number;
+}
+
+export interface CapsterSessionDoc {
+  sessionId: string;
+  deviceInfo: string;
+  loginAt: number;
+  lastSeen: number;
 }
 
 export interface BarberDatabaseState {
   version: number;
   capsters: Capster[];
   capsterProfile: CapsterProfile;
+  operationalConfig?: OperationalConfigDoc;
   customers: DataAkunPelanggan[];
   walkinQueue: DataAntreanWalkin[];
   quotas: Record<string, DataKuotaAntrean>;
@@ -214,7 +245,10 @@ export interface ServiceResult<T = void> {
     | 'BOOKING_CONFLICT'
     | 'RESCHEDULE_TOO_LATE'
     | 'AUTH_REQUIRED'
-    | 'UNAUTHORIZED';
+    | 'UNAUTHORIZED'
+    | 'SESSION_CONFLICT'
+    | 'OFFLINE_QUEUED'
+    | 'SERVER_ERROR';
   message?: string;
   conflictBookings?: DataBooking[];
 }
@@ -241,4 +275,39 @@ export interface QueueEstimationSummary {
   inServiceDetails: InServiceDetail[];
   sisaWaktuInServiceMenit: number;
   waitingList: DataAntreanWalkin[];
+}
+
+export interface SheetRekapSummary {
+  totalPemasukan: number;
+  totalPengeluaran: number;
+  labaBersih: number;
+  headers: string[];
+  rows: Array<Record<string, string | number>>;
+}
+
+export interface CapsterSheetResponse {
+  ok: boolean;
+  sheetUrl?: string;
+  rekap?: SheetRekapSummary;
+  transaksi?: {
+    headers: string[];
+    rows: Array<Record<string, string | number>>;
+  };
+  pelanggan?: {
+    headers: string[];
+    rows: Array<Record<string, string | number>>;
+  };
+  syncStats?: {
+    synced: number;
+    pending: number;
+    failed: number;
+    failedItems: Array<{
+      id: string;
+      tipe: 'booking' | 'walkin';
+      kode: string;
+      nama: string;
+      error?: string;
+    }>;
+  };
+  message?: string;
 }
