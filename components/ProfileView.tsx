@@ -21,8 +21,9 @@ interface ProfileViewProps {
     capsterFavoritId?: string;
     currentPassword?: string;
     newPassword?: string;
+    konfirmasiPassword?: string;
   }) => Promise<ServiceResult<{ customer: Customer }>>;
-  onDeleteAccount: () => ServiceResult<unknown>;
+  onDeleteAccount: () => Promise<ServiceResult<unknown>>;
 }
 
 export function ProfileView({
@@ -48,6 +49,7 @@ export function ProfileView({
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,7 +89,7 @@ export function ProfileView({
       const res = await onUpdateProfile({
         nama,
         email,
-        capsterFavoritId: capsterFavoritId || undefined,
+        capsterFavoritId,
         currentPassword:
           email.trim().toLowerCase() !==
             (currentCustomer.email || '').trim().toLowerCase() ||
@@ -95,6 +97,7 @@ export function ProfileView({
             ? currentPassword
             : undefined,
         newPassword: newPassword || undefined,
+        konfirmasiPassword: confirmNewPassword || undefined,
       });
 
       if (!res.ok) {
@@ -114,6 +117,25 @@ export function ProfileView({
       });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    if (isDeleting) return;
+    setIsDeleting(true);
+    setFeedback(null);
+    try {
+      const result = await onDeleteAccount();
+      if (!result.ok) {
+        setFeedback({
+          type: 'error',
+          text: result.message || 'Gagal menghapus akun.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghapus akun.' });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -333,10 +355,11 @@ export function ProfileView({
             </span>
             <button
               type="button"
-              onClick={() => onDeleteAccount()}
+              disabled={isDeleting}
+              onClick={() => void handleDeleteAccount()}
               className="min-h-[42px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
             >
-              Ya, Hapus Akun Sekarang
+              {isDeleting ? 'Menghapus...' : 'Ya, Hapus Akun Sekarang'}
             </button>
             <button
               type="button"

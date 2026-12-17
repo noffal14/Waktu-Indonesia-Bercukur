@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  getAdminDb,
-  verifyCapsterSessionRequest,
-} from '@/lib/server/firebase-admin';
+import { requireCapsterSession } from '@/lib/server/capster-session';
 import { readCapsterSpreadsheetData } from '@/lib/server/sheets-service';
-import type { DataAntreanWalkin, DataBooking } from '@/lib/types';
+import { db } from '@/src/lib/db';
+import { bookings, bookingServices, walkinQueue } from '@/src/lib/schema';
+import { eq, inArray } from 'drizzle-orm';
+import { mapBooking, mapServiceLines, mapWalkin } from '@/lib/server/neon-state';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const sessionCheck = await verifyCapsterSessionRequest(req);
+  const sessionCheck = await requireCapsterSession(req);
   if (!sessionCheck.ok) {
     return NextResponse.json(
       {
@@ -25,12 +25,16 @@ export async function GET(req: NextRequest) {
   const search = req.nextUrl.searchParams.get('search') || '';
 
   try {
-    const db = getAdminDb();
-    const [sheetRes, bookingSnap, walkinSnap] = await Promise.all([
+    const [sheetRes, bookingRows, walkinRows] = await Promise.all([
       readCapsterSpreadsheetData({ tanggal, search }),
-      db.collection('bookingsPrivate').get(),
-      db.collection('queuePrivate').where('status', '==', 'Selesai').get(),
+      db.select().from(bookings),
+      db.select().from(walkinQueue).where(eq(walkinQueue.status, 'Selesai')),
     ]);
+    const bookingLines = bookingRows.length
+      ? await db.select().from(bookingServices).where(
+          inArray(bookingServices.bookingId, bookingRows.map((row) => row.id))
+        )
+      : [];
 
     let synced = 0;
     let pending = 0;
@@ -43,8 +47,11 @@ export async function GET(req: NextRequest) {
       error?: string;
     }> = [];
 
-    for (const d of bookingSnap.docs) {
-      const b = d.data() as DataBooking;
+    for (const row of bookingRows) {
+      const b = mapBooking(
+        row,
+        mapServiceLines(bookingLines.filter((line) => line.bookingId === row.id))
+      );
       const st = b.sheetSyncStatus || 'pending';
       if (st === 'synced') synced++;
       else if (st === 'failed') {
@@ -61,8 +68,8 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    for (const d of walkinSnap.docs) {
-      const w = d.data() as DataAntreanWalkin;
+    for (const row of walkinRows) {
+      const w = mapWalkin(row);
       const st = w.sheetSyncStatus || 'pending';
       if (st === 'synced') synced++;
       else if (st === 'failed') {

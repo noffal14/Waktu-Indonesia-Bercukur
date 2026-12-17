@@ -50,9 +50,10 @@ export const users = pgTable(
   {
     id: uuid('id').primaryKey().defaultRandom(),
     name: text('name').notNull(),
-    email: text('email').notNull(),
+    email: text('email').notNull().unique(),
     passwordHash: text('password_hash').notNull(),
     whatsapp: text('whatsapp'),
+    favoriteCapsterId: text('favorite_capster_id'),
     role: userRoleEnum('role').notNull().default('pelanggan'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
@@ -60,9 +61,18 @@ export const users = pgTable(
   },
   (table) => [
     check('users_email_lowercase_check', sql`${table.email} = lower(${table.email})`),
-    uniqueIndex('users_email_unique_idx').on(sql`lower(${table.email})`),
   ]
 );
+
+export const authLoginAttempts = pgTable('auth_login_attempts', {
+  key: text('key').primaryKey(),
+  failedAttempts: integer('failed_attempts').notNull().default(0),
+  windowStartedAt: timestamp('window_started_at', { withTimezone: true })
+    .notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
 
 export const serviceCategories = pgTable('service_categories', {
   id: text('id').primaryKey(),
@@ -206,6 +216,11 @@ export const walkinQueue = pgTable(
       table.status
     ),
     index('walkin_queue_customer_id_idx').on(table.customerId),
+    uniqueIndex('walkin_queue_active_customer_day_unique')
+      .on(table.customerId, table.operationalDay)
+      .where(
+        sql`${table.customerId} IS NOT NULL AND ${table.status} IN ('Waiting', 'In-Service')`
+      ),
     check(
       'walkin_queue_actual_duration_nonnegative_check',
       sql`${table.actualDurationMinutes} IS NULL OR ${table.actualDurationMinutes} >= 0`

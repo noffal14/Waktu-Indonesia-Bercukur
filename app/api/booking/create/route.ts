@@ -1,19 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createBookingServer } from '@/lib/server/barber-mutations';
-import { verifyBearerToken } from '@/lib/server/firebase-admin';
+import { createBookingServer } from '@/lib/server/neon-mutations';
+import { getCurrentUser } from '@/src/lib/auth-api';
 import type { SelectedServiceInput } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  const auth = await verifyBearerToken(req);
-  if (!auth.ok) {
+  const user = await getCurrentUser(req);
+  if (!user) {
     return NextResponse.json(
-      { ok: false, errorCode: 'AUTH_REQUIRED', message: auth.message },
-      { status: auth.status }
+      { ok: false, errorCode: 'AUTH_REQUIRED', message: 'Sesi login tidak valid.' },
+      { status: 401 }
     );
   }
-  if (auth.decoded.role === 'capster') {
+  if (user.role !== 'pelanggan') {
     return NextResponse.json(
       {
         ok: false,
@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const res = await createBookingServer({
-      uid: auth.decoded.uid,
+      uid: user.id,
       capsterId: body.capsterId || 'hasan',
       tanggal: body.tanggal,
       jamSlot: body.jamSlot,

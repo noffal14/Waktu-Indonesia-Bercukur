@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
@@ -45,15 +45,15 @@ interface MyQueueViewProps {
   currentCustomer: Customer;
   isOffline: boolean;
   lastSyncedFormatted: string;
-  onRefresh: () => void;
-  onCancelWalkin: (walkinId: string) => ServiceResult<BarberDatabaseState>;
+  onRefresh: () => void | Promise<void>;
+  onCancelWalkin: (walkinId: string) => Promise<ServiceResult<void>>;
   onRescheduleBooking: (params: {
     bookingId: string;
     newCapsterId: string;
     newTanggal: string;
     newJamSlot: string;
-  }) => ServiceResult<{ booking: DataBooking; state: BarberDatabaseState }>;
-  onCancelBooking: (bookingId: string) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<{ booking: DataBooking }>>;
+  onCancelBooking: (bookingId: string) => Promise<ServiceResult<void>>;
   onNavigate: (view: AppView) => void;
 }
 
@@ -90,6 +90,8 @@ export function MyQueueView({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const actionInProgressRef = useRef(false);
 
   const getCapsterName = (id?: string) => {
     if (!id) return 'Hasan';
@@ -192,28 +194,93 @@ export function MyQueueView({
     setActionMsg(null);
   };
 
-  const handleConfirmReschedule = () => {
+  const handleConfirmReschedule = async () => {
     if (!reschedulingBooking || !reschedSlot) return;
-    const res = onRescheduleBooking({
-      bookingId: reschedulingBooking.id,
-      newCapsterId: reschedCapsterId,
-      newTanggal: reschedDate,
-      newJamSlot: reschedSlot,
-    });
-    if (!res.ok) {
-      setActionMsg({
-        type: 'error',
-        text: res.message || 'Gagal mengubah jadwal.',
+    if (actionInProgressRef.current) return;
+    actionInProgressRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      const res = await onRescheduleBooking({
+        bookingId: reschedulingBooking.id,
+        newCapsterId: reschedCapsterId,
+        newTanggal: reschedDate,
+        newJamSlot: reschedSlot,
       });
-      return;
+      if (!res.ok) {
+        setActionMsg({
+          type: 'error',
+          text: res.message || 'Gagal mengubah jadwal.',
+        });
+        return;
+      }
+      await onRefresh();
+      setActionMsg({
+        type: 'success',
+        text: `Jadwal booking ${reschedulingBooking.kodeTiket} berhasil dipindah ke ${getCapsterName(
+          reschedCapsterId
+        )} (${formatShortDateIndo(reschedDate)} · ${reschedSlot} WIB).`,
+      });
+      setReschedulingBooking(null);
+    } catch {
+      setActionMsg({ type: 'error', text: 'Gagal mengubah jadwal.' });
+    } finally {
+      actionInProgressRef.current = false;
+      setIsSubmittingAction(false);
     }
-    setActionMsg({
-      type: 'success',
-      text: `Jadwal booking ${reschedulingBooking.kodeTiket} berhasil dipindah ke ${getCapsterName(
-        reschedCapsterId
-      )} (${formatShortDateIndo(reschedDate)} · ${reschedSlot} WIB).`,
-    });
-    setReschedulingBooking(null);
+  };
+
+  const handleCancelWalkin = async (walkinId: string, ticketNumber: string) => {
+    if (actionInProgressRef.current) return;
+    actionInProgressRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      const res = await onCancelWalkin(walkinId);
+      if (!res.ok) {
+        setActionMsg({
+          type: 'error',
+          text: res.message || 'Gagal membatalkan antrean.',
+        });
+        return;
+      }
+      await onRefresh();
+      setConfirmCancelWalkinId(null);
+      setActionMsg({
+        type: 'success',
+        text: `Antrean ${ticketNumber} telah dibatalkan.`,
+      });
+    } catch {
+      setActionMsg({ type: 'error', text: 'Gagal membatalkan antrean.' });
+    } finally {
+      actionInProgressRef.current = false;
+      setIsSubmittingAction(false);
+    }
+  };
+
+  const handleCancelBooking = async (bookingId: string, ticketCode: string) => {
+    if (actionInProgressRef.current) return;
+    actionInProgressRef.current = true;
+    setIsSubmittingAction(true);
+    try {
+      const res = await onCancelBooking(bookingId);
+      if (!res.ok) {
+        setActionMsg({
+          type: 'error',
+          text: res.message || 'Gagal membatalkan booking.',
+        });
+        return;
+      }
+      await onRefresh();
+      setConfirmCancelBookingId(null);
+      setActionMsg({
+        type: 'success',
+        text: `Booking ${ticketCode} dibatalkan dan slot kembali Available.`,
+      });
+    } catch {
+      setActionMsg({ type: 'error', text: 'Gagal membatalkan booking.' });
+    } finally {
+      actionInProgressRef.current = false;
+      setIsSubmittingAction(false);
+    }
   };
 
   const dateOptions = Array.from({ length: 7 }, (_, i) =>
@@ -477,16 +544,13 @@ export function MyQueueView({
                       </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          const res = onCancelWalkin(myActiveWalkin.id);
-                          setConfirmCancelWalkinId(null);
-                          setActionMsg({
-                            type: res.ok ? 'success' : 'error',
-                            text: res.ok
-                              ? `Antrean ${myActiveWalkin.nomorAntrean} telah dibatalkan.`
-                              : res.message || 'Gagal membatalkan antrean.',
-                          });
-                        }}
+                        disabled={isSubmittingAction}
+                        onClick={() =>
+                          void handleCancelWalkin(
+                            myActiveWalkin.id,
+                            myActiveWalkin.nomorAntrean
+                          )
+                        }
                         className="min-h-[38px] px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold"
                       >
                         Ya, Batalkan
@@ -684,16 +748,10 @@ export function MyQueueView({
                           </span>
                           <button
                             type="button"
-                            onClick={() => {
-                              const res = onCancelBooking(b.id);
-                              setConfirmCancelBookingId(null);
-                              setActionMsg({
-                                type: res.ok ? 'success' : 'error',
-                                text: res.ok
-                                  ? `Booking ${b.kodeTiket} dibatalkan dan slot kembali Available.`
-                                  : res.message || 'Gagal membatalkan booking.',
-                              });
-                            }}
+                            disabled={isSubmittingAction}
+                            onClick={() =>
+                              void handleCancelBooking(b.id, b.kodeTiket)
+                            }
                             className="min-h-[38px] px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold"
                           >
                             Ya, Batalkan
@@ -868,7 +926,7 @@ export function MyQueueView({
           <div className="flex flex-wrap gap-2.5 pt-2">
             <button
               type="button"
-              disabled={!reschedSlot}
+              disabled={!reschedSlot || isSubmittingAction}
               onClick={handleConfirmReschedule}
               className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 text-xs sm:text-sm font-semibold"
             >

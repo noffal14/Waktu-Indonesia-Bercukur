@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
 import { useBarberStore } from '@/hooks/use-barber-store';
-import { AppView } from '@/lib/types';
+import { AppView, ServiceResult } from '@/lib/types';
 import { BookingView } from './BookingView';
 import { HomeView } from './HomeView';
 import { MyQueueView } from './MyQueueView';
@@ -129,6 +129,11 @@ export function BarberAppShell() {
     navigateTo('booking');
   };
 
+  const refreshStore = async () => {
+    await store.refreshFromStore();
+    router.refresh();
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0B0D] text-[#F5F5F4]">
       <TopNav
@@ -186,6 +191,7 @@ export function BarberAppShell() {
                       currentCustomer={store.currentCustomer}
                       activeCustomerWalkin={store.activeCustomerWalkin}
                       isOffline={store.isOffline}
+                      onRefresh={refreshStore}
                       onTakeWalkin={store.takeWalkinQueue}
                       onNavigate={navigateTo}
                       onBookTomorrow={handleBookTomorrow}
@@ -228,6 +234,7 @@ export function BarberAppShell() {
                       preselectedBooking={preselectedBooking}
                       activeCustomerBooking={store.activeCustomerBooking}
                       isOffline={store.isOffline}
+                      onRefresh={refreshStore}
                       onCreateBooking={store.createBooking}
                       onNavigate={navigateTo}
                     />
@@ -243,7 +250,7 @@ export function BarberAppShell() {
                       currentCustomer={store.currentCustomer}
                       isOffline={store.isOffline}
                       lastSyncedFormatted={store.lastSyncedFormatted}
-                      onRefresh={store.refreshFromStore}
+                      onRefresh={refreshStore}
                       onCancelWalkin={store.cancelCustomerWalkin}
                       onRescheduleBooking={store.rescheduleBooking}
                       onCancelBooking={store.cancelCustomerBooking}
@@ -257,16 +264,25 @@ export function BarberAppShell() {
                       currentCustomer={store.currentCustomer}
                       capsters={store.dbState.capsters}
                       onUpdateProfile={store.updateCustomerProfile}
-                      onDeleteAccount={() => {
-                        const res = store.deleteCustomerAccount();
-                        if (res.ok) {
-                          setCurrentView('beranda');
-                          if (viewParam) {
-                            router.replace('/');
+                      onDeleteAccount={async () => {
+                        try {
+                          const res = await store.deleteCustomerAccount();
+                          if (res.ok) {
+                            setCurrentView('beranda');
+                            if (viewParam) {
+                              router.replace('/');
+                            }
+                            scrollToTop();
                           }
-                          scrollToTop();
+                          return res;
+                        } catch (error) {
+                          console.error('[customer/delete-account] Failed:', error);
+                          return {
+                            ok: false,
+                            errorCode: 'SERVER_ERROR',
+                            message: 'Gagal menghapus akun pelanggan.',
+                          } satisfies ServiceResult<unknown>;
                         }
-                        return res;
                       }}
                     />
                   )}

@@ -1,55 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { expireLateBookingsAndQueues } from '@/lib/server/barber-mutations';
+import { expireLateBookingsAndQueues } from '@/lib/server/neon-mutations';
 import {
-  CAPSTER_DOC_ID,
-  getAdminDb,
-  verifyCapsterSessionRequest,
-} from '@/lib/server/firebase-admin';
+  requireCapsterSession,
+  touchCapsterSession,
+} from '@/lib/server/capster-session';
 
 export const dynamic = 'force-dynamic';
 
-export async function POST(req: NextRequest) {
+export async function POST(request: NextRequest) {
   let body: { sessionId?: string } = {};
   try {
-    body = await req.json();
+    body = await request.json();
   } catch {
     body = {};
   }
-
-  const check = await verifyCapsterSessionRequest(req, body.sessionId);
+  const check = await requireCapsterSession(request, body.sessionId);
   if (!check.ok) {
     return NextResponse.json(
-      {
-        ok: false,
-        errorCode: check.code,
-        message: check.message,
-      },
+      { ok: false, errorCode: check.code, message: check.message },
       { status: check.status }
     );
   }
-
-  const now = Date.now();
   try {
-    const db = getAdminDb();
-    await db
-      .collection('capsterSessions')
-      .doc(CAPSTER_DOC_ID)
-      .set({ lastSeen: now }, { merge: true });
-
-    await expireLateBookingsAndQueues(now).catch(() => {});
-
-    return NextResponse.json({
-      ok: true,
-      serverNowMs: now,
-    });
-  } catch (err) {
-    console.error('[Capster Heartbeat] Error:', err);
+    const updated = await touchCapsterSession(
+      check.user.capsterId!,
+      check.sessionId
+    );
+    if (!updated) {
+      return NextResponse.json(
+        { ok: false, errorCode: 'SESSION_CONFLICT', message: 'Sesi capster telah berakhir.' },
+        { status: 401 }
+      );
+    }
+    await expireLateBookingsAndQueues(Date.now());
+    return NextResponse.json({ ok: true, serverNowMs: Date.now() });
+  } catch (error) {
+    console.error('[capster/heartbeat] Failed to update session:', error);
     return NextResponse.json(
-      {
-        ok: false,
-        errorCode: 'SERVER_ERROR',
-        message: 'Gagal memperbarui heartbeat sesi.',
-      },
+      { ok: false, errorCode: 'SERVER_ERROR', message: 'Gagal memperbarui sesi capster.' },
       { status: 500 }
     );
   }

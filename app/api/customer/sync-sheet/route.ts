@@ -1,71 +1,69 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { trySyncCustomerNonBlocking } from '@/lib/server/barber-mutations';
-import { getAdminDb, verifyBearerToken } from '@/lib/server/firebase-admin';
-import type { Customer } from '@/lib/types';
+import { and, eq, inArray } from 'drizzle-orm';
+import { getCurrentUser } from '@/src/lib/auth-api';
+import { db } from '@/src/lib/db';
+import { bookings, users, walkinQueue } from '@/src/lib/schema';
+import { trySyncCustomerNonBlocking } from '@/lib/server/neon-mutations';
 
 export const dynamic = 'force-dynamic';
 
-function maskName(name?: string): string {
-  const clean = name?.trim();
-  if (!clean) return 'Tamu';
-  if (clean.length <= 2) return `${clean.charAt(0)}***`;
-  return `${clean.slice(0, 2)}***`;
-}
-
-export async function POST(req: NextRequest) {
-  const auth = await verifyBearerToken(req);
-  if (!auth.ok) {
+export async function POST(request: NextRequest) {
+  const user = await getCurrentUser(request);
+  if (!user) {
     return NextResponse.json(
-      { ok: false, message: auth.message },
-      { status: auth.status }
+      { ok: false, message: 'Sesi tidak valid.' },
+      { status: 401 }
     );
   }
-
-  if (auth.decoded.role === 'capster') {
+  if (user.role !== 'pelanggan') {
     return NextResponse.json({ ok: true });
   }
-
-  const uid = auth.decoded.uid;
   try {
-    const db = getAdminDb();
-    const custSnap = await db.collection('customers').doc(uid).get();
-    if (custSnap.exists) {
-      const cust = custSnap.data() as Customer;
-      const [walkinSnap, bookingSnap] = await Promise.all([
-        db.collection('queuePrivate').where('customerId', '==', uid).get(),
-        db.collection('bookingsPrivate').where('customerId', '==', uid).get(),
-      ]);
-
-      const batch = db.batch();
-      let hasBatchUpdates = false;
-      for (const d of walkinSnap.docs) {
-        const w = d.data() as { status?: string; id: string };
-        if (w.status === 'Waiting' || w.status === 'In-Service') {
-          batch.set(d.ref, { namaPelanggan: cust.nama }, { merge: true });
-          batch.set(
-            db.collection('queuePublic').doc(w.id),
-            { namaSamaran: maskName(cust.nama) },
-            { merge: true }
-          );
-          hasBatchUpdates = true;
-        }
-      }
-      for (const d of bookingSnap.docs) {
-        const b = d.data() as { status?: string };
-        if (b.status === 'Booked' || b.status === 'In-Service') {
-          batch.set(d.ref, { nama: cust.nama }, { merge: true });
-          hasBatchUpdates = true;
-        }
-      }
-      if (hasBatchUpdates) {
-        await batch.commit();
-      }
+    const [storedUser] = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, user.id))
+      .limit(1);
+    if (!storedUser) {
+      return NextResponse.json(
+        { ok: false, message: 'Pelanggan tidak ditemukan.' },
+        { status: 404 }
+      );
     }
-
-    const sheetRes = await trySyncCustomerNonBlocking(uid);
-    return NextResponse.json({ ok: true, sheetSynced: sheetRes.ok });
-  } catch (err) {
-    console.error('[API /customer/sync-sheet] Error:', err);
-    return NextResponse.json({ ok: false, message: 'Gagal menyinkronkan profil.' });
+    await db.transaction(async (tx) => {
+      await tx
+        .update(walkinQueue)
+        .set({
+          customerName: storedUser.name,
+          publicName: `${storedUser.name.slice(0, 2)}***`,
+          whatsapp: storedUser.whatsapp || '',
+        })
+        .where(
+          and(
+            eq(walkinQueue.customerId, user.id),
+            inArray(walkinQueue.status, ['Waiting', 'In-Service'])
+          )
+        );
+      await tx
+        .update(bookings)
+        .set({
+          customerName: storedUser.name,
+          whatsapp: storedUser.whatsapp || '',
+        })
+        .where(
+          and(
+            eq(bookings.customerId, user.id),
+            inArray(bookings.status, ['Booked', 'In-Service'])
+          )
+        );
+    });
+    const sheet = await trySyncCustomerNonBlocking(user.id);
+    return NextResponse.json({ ok: true, sheetSynced: sheet.ok });
+  } catch (error) {
+    console.error('[api/customer/sync-sheet] Failed to sync profile:', error);
+    return NextResponse.json(
+      { ok: false, message: 'Gagal menyinkronkan profil.' },
+      { status: 500 }
+    );
   }
 }

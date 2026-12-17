@@ -2,13 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   executeCapsterActionServer,
   type CapsterActionPayload,
-} from '@/lib/server/barber-mutations';
-import { verifyCapsterSessionRequest } from '@/lib/server/firebase-admin';
+} from '@/lib/server/neon-mutations';
+import { requireCapsterSession } from '@/lib/server/capster-session';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  const sessionCheck = await verifyCapsterSessionRequest(req);
+  const sessionCheck = await requireCapsterSession(req);
   if (!sessionCheck.ok) {
     return NextResponse.json(
       {
@@ -46,11 +46,11 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const capsterName =
-      typeof sessionCheck.decoded.name === 'string'
-        ? sessionCheck.decoded.name
-        : 'Hasan';
-    const res = await executeCapsterActionServer(body, capsterName);
+    const res = await executeCapsterActionServer(
+      body,
+      sessionCheck.user.capsterId!,
+      sessionCheck.user.name
+    );
     const status = res.ok
       ? 200
       : res.errorCode === 'BOOKING_CONFLICT'

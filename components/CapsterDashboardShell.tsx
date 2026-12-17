@@ -95,6 +95,7 @@ export function CapsterDashboardShell() {
           queueEstimation={store.queueEstimation}
           sessionRole={store.sessionRole}
           loggedInCapster={store.loggedInCapster}
+          onRefresh={() => router.refresh()}
           onRedirectHome={() => router.replace('/')}
           onLogout={() => {
             setLoggingOut(true);

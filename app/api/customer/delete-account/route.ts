@@ -1,19 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { deleteCustomerAccountServer } from '@/lib/server/barber-mutations';
-import { getAdminAuth, verifyBearerToken } from '@/lib/server/firebase-admin';
+import { deleteCustomerAccountServer } from '@/lib/server/neon-mutations';
+import { getCurrentUser } from '@/src/lib/auth-api';
+import {
+  AUTH_SESSION_COOKIE,
+  getAuthCookieOptions,
+} from '@/src/lib/session';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  const auth = await verifyBearerToken(req);
-  if (!auth.ok) {
+  const user = await getCurrentUser(req);
+  if (!user) {
     return NextResponse.json(
-      { ok: false, errorCode: 'AUTH_REQUIRED', message: auth.message },
-      { status: auth.status }
+      { ok: false, errorCode: 'AUTH_REQUIRED', message: 'Sesi tidak valid.' },
+      { status: 401 }
     );
   }
 
-  if (auth.decoded.role === 'capster') {
+  if (user.role === 'capster') {
     return NextResponse.json(
       {
         ok: false,
@@ -24,15 +28,15 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const uid = auth.decoded.uid;
+  const uid = user.id;
   try {
     await deleteCustomerAccountServer(uid);
-    await getAdminAuth()
-      .deleteUser(uid)
-      .catch((err) => {
-        console.warn('[API /customer/delete-account] Auth delete warning:', err);
-      });
-    return NextResponse.json({ ok: true });
+    const response = NextResponse.json({ ok: true });
+    response.cookies.set(AUTH_SESSION_COOKIE, '', {
+      ...getAuthCookieOptions(),
+      maxAge: 0,
+    });
+    return response;
   } catch (err) {
     console.error('[API /customer/delete-account] Error:', err);
     return NextResponse.json(

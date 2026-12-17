@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   expireLateBookingsAndQueues,
   retryPendingSheetSyncs,
-} from '@/lib/server/barber-mutations';
-import { verifyCronSecret } from '@/lib/server/firebase-admin';
+} from '@/lib/server/neon-mutations';
+import { verifyCronSecret } from '@/lib/server/cron-auth';
 
 export const dynamic = 'force-dynamic';
 

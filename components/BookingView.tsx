@@ -59,16 +59,14 @@ interface BookingViewProps {
   } | null;
   activeCustomerBooking: DataBooking | null;
   isOffline: boolean;
+  onRefresh: () => void | Promise<void>;
   onCreateBooking: (params: {
     customerId?: string;
     capsterId: string;
     tanggal: string;
     jamSlot: string;
     selectedServices?: SelectedServiceInput[];
-  }) => ServiceResult<{
-    booking: DataBooking;
-    state: BarberDatabaseState;
-  }>;
+  }) => Promise<ServiceResult<{ booking: DataBooking }>>;
   onNavigate: (view: AppView) => void;
 }
 
@@ -81,6 +79,7 @@ export function BookingView({
   preselectedBooking,
   activeCustomerBooking,
   isOffline,
+  onRefresh,
   onCreateBooking,
   onNavigate,
 }: BookingViewProps) {
@@ -112,6 +111,7 @@ export function BookingView({
   );
   const [formError, setFormError] = useState<string | null>(null);
   const [issuedBooking, setIssuedBooking] = useState<DataBooking | null>(null);
+  const [isSubmittingBooking, setIsSubmittingBooking] = useState(false);
 
   // Cek Tiket state
   const [searchCode, setSearchCode] = useState<string>('');
@@ -180,7 +180,7 @@ export function BookingView({
     });
   };
 
-  const handleConfirmBooking = (e: React.FormEvent) => {
+  const handleConfirmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
@@ -196,27 +196,35 @@ export function BookingView({
       return;
     }
 
-    const res = onCreateBooking({
-      customerId: currentCustomer.id,
-      capsterId: selectedCapster.id,
-      tanggal: effectiveTanggal,
-      jamSlot: effectiveJamSlot,
-      selectedServices: selectionList,
-    });
+    setIsSubmittingBooking(true);
+    try {
+      const res = await onCreateBooking({
+        customerId: currentCustomer.id,
+        capsterId: selectedCapster.id,
+        tanggal: effectiveTanggal,
+        jamSlot: effectiveJamSlot,
+        selectedServices: selectionList,
+      });
 
-    if (!res.ok || !res.data) {
-      setFormError(
-        res.message || 'Gagal membuat booking. Silakan pilih slot lain.'
-      );
-      if (res.errorCode === 'SLOT_TAKEN') {
-        setJamSlot('');
+      if (!res.ok || !res.data) {
+        setFormError(
+          res.message || 'Gagal membuat booking. Silakan pilih slot lain.'
+        );
+        if (res.errorCode === 'SLOT_TAKEN') {
+          setJamSlot('');
+        }
+        return;
       }
-      return;
-    }
 
-    setIssuedBooking(res.data.booking);
-    setCheckedTicket(res.data.booking);
-    setJamSlot('');
+      await onRefresh();
+      setIssuedBooking(res.data.booking);
+      setCheckedTicket(res.data.booking);
+      setJamSlot('');
+    } catch {
+      setFormError('Gagal membuat booking. Silakan coba lagi.');
+    } finally {
+      setIsSubmittingBooking(false);
+    }
   };
 
   const handleLookupTicket = (codeInput: string) => {
@@ -969,7 +977,10 @@ export function BookingView({
                 <button
                   type="submit"
                   disabled={
-                    isOffline || config.isLibur || pricing.lines.length === 0
+                    isOffline ||
+                    isSubmittingBooking ||
+                    config.isLibur ||
+                    pricing.lines.length === 0
                   }
                   className="w-full min-h-[54px] px-6 py-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-semibold text-base flex items-center justify-center gap-2 transition-colors"
                 >

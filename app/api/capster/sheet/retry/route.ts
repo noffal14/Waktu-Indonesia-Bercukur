@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { retryPendingSheetSyncs } from '@/lib/server/barber-mutations';
-import { verifyCapsterSessionRequest } from '@/lib/server/firebase-admin';
+import { retryPendingSheetSyncs } from '@/lib/server/neon-mutations';
+import { requireCapsterSession } from '@/lib/server/capster-session';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-  const sessionCheck = await verifyCapsterSessionRequest(req);
+  const sessionCheck = await requireCapsterSession(req);
   if (!sessionCheck.ok) {
     return NextResponse.json(
       {

@@ -40,15 +40,15 @@ interface WalkinViewProps {
   currentCustomer: Customer;
   activeCustomerWalkin: DataAntreanWalkin | null;
   isOffline: boolean;
+  onRefresh: () => void | Promise<void>;
   onTakeWalkin: (params: {
     customerId?: string;
     capsterId?: string;
-  }) => ServiceResult<{
+  }) => Promise<ServiceResult<{
     ticket: DataAntreanWalkin;
     antreanDiDepan: number;
     estimasiMenit: number;
-    state: BarberDatabaseState;
-  }>;
+  }>>;
   onNavigate: (view: AppView) => void;
   onBookTomorrow: (tomorrowStr: string) => void;
 }
@@ -63,6 +63,7 @@ export function WalkinView({
   currentCustomer,
   activeCustomerWalkin,
   isOffline,
+  onRefresh,
   onTakeWalkin,
   onNavigate,
   onBookTomorrow,
@@ -76,6 +77,7 @@ export function WalkinView({
   const [capsterId, setCapsterId] = useState(defaultCapsterId);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [justIssued, setJustIssued] = useState<DataAntreanWalkin | null>(null);
+  const [isTakingWalkin, setIsTakingWalkin] = useState(false);
 
   const sisaKuota = Math.max(
     0,
@@ -104,20 +106,28 @@ export function WalkinView({
       ? activeCustomerWalkin
       : null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const res = onTakeWalkin({
-      customerId: currentCustomer.id,
-      capsterId: capsterId || defaultCapsterId,
-    });
-    if (!res.ok || !res.data) {
-      setErrorMsg(
-        res.message || 'Gagal mengambil nomor antrean. Silakan coba lagi.'
-      );
-      return;
+    setIsTakingWalkin(true);
+    try {
+      const res = await onTakeWalkin({
+        customerId: currentCustomer.id,
+        capsterId: capsterId || defaultCapsterId,
+      });
+      if (!res.ok || !res.data) {
+        setErrorMsg(
+          res.message || 'Gagal mengambil nomor antrean. Silakan coba lagi.'
+        );
+        return;
+      }
+      await onRefresh();
+      setJustIssued(res.data.ticket);
+    } catch {
+      setErrorMsg('Gagal mengambil nomor antrean. Silakan coba lagi.');
+    } finally {
+      setIsTakingWalkin(false);
     }
-    setJustIssued(res.data.ticket);
   };
 
   const liveTicket = displayedTicket
@@ -460,7 +470,7 @@ export function WalkinView({
 
           <button
             type="submit"
-            disabled={isOffline}
+            disabled={isOffline || isTakingWalkin}
             className="w-full min-h-[54px] px-6 py-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 font-semibold text-base flex items-center justify-center gap-2 transition-colors"
           >
             <Ticket className="w-5 h-5" />

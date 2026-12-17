@@ -26,9 +26,10 @@ interface AuthViewProps {
   ) => Promise<ServiceResult<{ customer: Customer }>>;
   onRegister: (params: {
     nama: string;
-    nomorWhatsApp: string;
+    nomorWhatsApp?: string;
     email: string;
     password: string;
+    konfirmasiPassword: string;
     capsterFavoritId?: string;
   }) => Promise<ServiceResult<{ customer: Customer }>>;
   onAuthSuccess: () => void;
@@ -104,11 +105,13 @@ export function AuthView({
       errors.nama = 'Nama lengkap wajib diisi minimal 3 karakter.';
     }
 
-    const waCheck = validateIndonesianWhatsApp(regWa);
-    if (!waCheck.valid) {
-      errors.wa =
-        waCheck.error ||
-        'Gunakan nomor WhatsApp Indonesia yang valid (08xx / 628xx).';
+    if (regWa.trim()) {
+      const waCheck = validateIndonesianWhatsApp(regWa);
+      if (!waCheck.valid) {
+        errors.wa =
+          waCheck.error ||
+          'Gunakan nomor WhatsApp Indonesia yang valid (08xx / 628xx).';
+      }
     }
 
     const emailCheck = validateEmailOptional(regEmail);
@@ -139,9 +142,10 @@ export function AuthView({
     try {
       const res = await onRegister({
         nama: regNama,
-        nomorWhatsApp: regWa,
+        nomorWhatsApp: regWa.trim() || undefined,
         email: emailCheck.cleaned,
         password: regPassword,
+        konfirmasiPassword: regConfirmPassword,
         capsterFavoritId: regCapsterId || capsters[0]?.id,
       });
 
@@ -357,7 +361,8 @@ export function AuthView({
               htmlFor="reg-wa"
               className="block text-sm font-medium text-stone-200 mb-1.5"
             >
-              Nomor WhatsApp <span className="text-rose-400">*</span>
+              Nomor WhatsApp{' '}
+              <span className="text-zinc-400 font-normal">(opsional)</span>
             </label>
             <input
               id="reg-wa"
@@ -371,7 +376,7 @@ export function AuthView({
               className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm font-mono focus:outline-none focus:border-amber-400"
             />
             <p className="text-[11px] text-zinc-500 mt-1">
-              Digunakan untuk booking dan informasi antrean.
+              Bisa ditambahkan untuk kebutuhan booking dan informasi antrean.
             </p>
             {fieldErrors.wa && (
               <p className="text-xs text-rose-400 mt-1">{fieldErrors.wa}</p>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -57,6 +57,7 @@ import {
   DataKuotaAntrean,
   Promo,
   QueueEstimationSummary,
+  SelectedServiceInput,
   ServiceResult,
   SessionRole,
 } from '@/lib/types';
@@ -76,36 +77,45 @@ interface CapsterPortalViewProps {
   queueEstimation: QueueEstimationSummary;
   sessionRole: SessionRole;
   loggedInCapster: Capster | null;
+  onRefresh: () => void;
   onRedirectHome: () => void;
   onLogout: () => void;
   onCallWalkin: (
     walkinId: string,
     capsterId?: string
-  ) => ServiceResult<BarberDatabaseState>;
+  ) => Promise<ServiceResult<void>>;
   onCompleteWalkin: (
     walkinId: string,
-    overrideDurationMinutes?: number
-  ) => ServiceResult<BarberDatabaseState>;
-  onCancelWalkin: (walkinId: string) => ServiceResult<BarberDatabaseState>;
-  onStartBooking: (bookingId: string) => ServiceResult<BarberDatabaseState>;
+    options?: {
+      overrideDurationMinutes?: number;
+      selectedServices?: SelectedServiceInput[];
+      hargaFinal?: number;
+    }
+  ) => Promise<ServiceResult<void>>;
+  onCancelWalkin: (walkinId: string) => Promise<ServiceResult<void>>;
+  onStartBooking: (bookingId: string) => Promise<ServiceResult<void>>;
   onCompleteBooking: (
     bookingId: string,
-    overrideDurationMinutes?: number
-  ) => ServiceResult<BarberDatabaseState>;
+    options?: {
+      overrideDurationMinutes?: number;
+      hargaFinal?: number;
+      diskonFinalPersen?: number;
+    }
+  ) => Promise<ServiceResult<void>>;
   onCancelBookingManual: (
     bookingId: string
-  ) => ServiceResult<BarberDatabaseState>;
+  ) => Promise<ServiceResult<void>>;
   onUpdateQuota: (
     operationalDayKey: string,
     maxQuota: number
-  ) => ServiceResult<BarberDatabaseState>;
+  ) => Promise<ServiceResult<void>>;
   onSetDayOff: (params: {
     capsterId: string;
     tanggal: string;
     isLibur: boolean;
     alasanLibur?: string;
     forceCancelConflicts?: boolean;
-  }) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<void>>;
   onSetSlotManual: (params: {
     capsterId: string;
     tanggal: string;
@@ -113,7 +123,7 @@ interface CapsterPortalViewProps {
     mode: 'tersedia' | 'tidak_tersedia' | 'terisi_manual';
     catatan?: string;
     forceCancelConflict?: boolean;
-  }) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<void>>;
   onCreatePromo: (params: {
     judul: string;
     deskripsi: string;
@@ -123,7 +133,7 @@ interface CapsterPortalViewProps {
     aktif: boolean;
     berlakuDari?: string;
     berlakuSampai?: string;
-  }) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<void>>;
   onUpdatePromo: (
     promoId: string,
     params: {
@@ -136,20 +146,20 @@ interface CapsterPortalViewProps {
       berlakuDari?: string;
       berlakuSampai?: string;
     }
-  ) => ServiceResult<BarberDatabaseState>;
-  onTogglePromoActive: (promoId: string) => ServiceResult<BarberDatabaseState>;
-  onDeletePromo: (promoId: string) => ServiceResult<BarberDatabaseState>;
+  ) => Promise<ServiceResult<void>>;
+  onTogglePromoActive: (promoId: string) => Promise<ServiceResult<void>>;
+  onDeletePromo: (promoId: string) => Promise<ServiceResult<void>>;
   onUpdateCapsterProfile: (params: {
     pengalaman: string;
     nomorWhatsApp: string;
     instagramCapster: string;
     instagramBarbershop: string;
-  }) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<void>>;
   onChangeCapsterPassword: (params: {
     currentPassword: string;
     newPassword: string;
     confirmPassword: string;
-  }) => ServiceResult<BarberDatabaseState>;
+  }) => Promise<ServiceResult<void>>;
 }
 
 type DashboardTab = 'berlangsung' | 'riwayat' | 'jadwal' | 'promo' | 'profil';
@@ -187,6 +197,7 @@ export function CapsterPortalView({
   todayQuota,
   sessionRole,
   loggedInCapster,
+  onRefresh,
   onRedirectHome,
   onLogout,
   onCallWalkin,
@@ -205,6 +216,8 @@ export function CapsterPortalView({
   onUpdateCapsterProfile,
   onChangeCapsterPassword,
 }: CapsterPortalViewProps) {
+  const actionInProgressRef = useRef(false);
+  const [actionInProgress, setActionInProgress] = useState(false);
   const [activeTab, setActiveTab] = useState<DashboardTab>('berlangsung');
   const [completingItem, setCompletingItem] = useState<{
     type: 'walkin' | 'booking';
@@ -469,19 +482,45 @@ export function CapsterPortalView({
     setCompletingItem({ type, id, minutes: computedElapsed });
   };
 
-  const handleActionResult = (
-    res: ServiceResult<BarberDatabaseState>,
+  const handleActionResult = async (
+    action: () => Promise<ServiceResult<void>>,
     successMsg?: string
-  ) => {
-    if (!res.ok) {
-      setActionNotice({
-        type: 'error',
-        text: res.message || 'Aksi gagal dijalankan.',
-      });
-      return;
+  ): Promise<ServiceResult<void>> => {
+    if (actionInProgressRef.current) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_STATE',
+        message: 'Aksi sedang diproses.',
+      };
     }
-    if (successMsg) {
-      setActionNotice({ type: 'success', text: successMsg });
+    actionInProgressRef.current = true;
+    setActionInProgress(true);
+    try {
+      const res = await action();
+      if (!res.ok) {
+        setActionNotice({
+          type: 'error',
+          text: res.message || 'Aksi gagal dijalankan.',
+        });
+        return res;
+      }
+      onRefresh();
+      if (successMsg) {
+        setActionNotice({ type: 'success', text: successMsg });
+      }
+      return res;
+    } catch {
+      const message = 'Aksi gagal dijalankan. Silakan coba lagi.';
+      const res: ServiceResult<void> = {
+        ok: false,
+        errorCode: 'SERVER_ERROR',
+        message,
+      };
+      setActionNotice({ type: 'error', text: message });
+      return res;
+    } finally {
+      actionInProgressRef.current = false;
+      setActionInProgress(false);
     }
   };
 
@@ -496,17 +535,23 @@ export function CapsterPortalView({
       effectiveSchedDate
     );
 
-  const handleToggleDayOff = (forceCancelConflicts = false) => {
+  const handleToggleDayOff = async (forceCancelConflicts = false) => {
     const nextLibur = !editConfig.isLibur;
-    const res = onSetDayOff({
-      capsterId: loggedInCapster.id,
-      tanggal: effectiveSchedDate,
-      isLibur: nextLibur,
-      alasanLibur: nextLibur
-        ? dayOffReason.trim() || 'Libur / Izin Capster'
-        : undefined,
-      forceCancelConflicts,
-    });
+    const res = await handleActionResult(
+      () =>
+        onSetDayOff({
+          capsterId: loggedInCapster.id,
+          tanggal: effectiveSchedDate,
+          isLibur: nextLibur,
+          alasanLibur: nextLibur
+            ? dayOffReason.trim() || 'Libur / Izin Capster'
+            : undefined,
+          forceCancelConflicts,
+        }),
+      nextLibur
+        ? `Tanggal ${formatShortDateIndo(effectiveSchedDate)} ditandai Libur / Tidak Beroperasi.`
+        : `Status libur pada ${formatShortDateIndo(effectiveSchedDate)} dibatalkan. Jadwal aktif kembali.`
+    );
 
     if (!res.ok && res.errorCode === 'BOOKING_CONFLICT' && res.conflictBookings) {
       setPendingConflict({
@@ -524,28 +569,30 @@ export function CapsterPortalView({
     }
 
     setPendingConflict(null);
-    handleActionResult(
-      res,
-      nextLibur
-        ? `Tanggal ${formatShortDateIndo(effectiveSchedDate)} ditandai Libur / Tidak Beroperasi.`
-        : `Status libur pada ${formatShortDateIndo(effectiveSchedDate)} dibatalkan. Jadwal aktif kembali.`
-    );
   };
 
-  const handleApplySlotManual = (
+  const handleApplySlotManual = async (
     jam: string,
     mode: 'tersedia' | 'tidak_tersedia' | 'terisi_manual',
     catatan?: string,
     forceCancelConflict = false
   ) => {
-    const res = onSetSlotManual({
-      capsterId: loggedInCapster.id,
-      tanggal: effectiveSchedDate,
-      jam,
-      mode,
-      catatan,
-      forceCancelConflict,
-    });
+    const res = await handleActionResult(
+      () =>
+        onSetSlotManual({
+          capsterId: loggedInCapster.id,
+          tanggal: effectiveSchedDate,
+          jam,
+          mode,
+          catatan,
+          forceCancelConflict,
+        }),
+      mode === 'tersedia'
+        ? `Slot ${jam} WIB dikembalikan ke status Tersedia.`
+        : mode === 'tidak_tersedia'
+          ? `Slot ${jam} WIB ditandai Tidak Tersedia.`
+          : `Slot ${jam} WIB ditandai Terisi Manual (Booked).`
+    );
 
     if (!res.ok && res.errorCode === 'BOOKING_CONFLICT' && res.conflictBookings) {
       if (mode !== 'tersedia') {
@@ -568,51 +615,47 @@ export function CapsterPortalView({
     setPendingConflict(null);
     setEditingSlotJam(null);
     setSlotNoteDraft('');
-    handleActionResult(
-      res,
-      mode === 'tersedia'
-        ? `Slot ${jam} WIB dikembalikan ke status Tersedia.`
-        : mode === 'tidak_tersedia'
-          ? `Slot ${jam} WIB ditandai Tidak Tersedia.`
-          : `Slot ${jam} WIB ditandai Terisi Manual (Booked).`
-    );
   };
 
-  const handleConfirmConflictCancellation = () => {
+  const handleConfirmConflictCancellation = async () => {
     if (!pendingConflict) return;
     if (pendingConflict.kind === 'dayoff') {
-      const res = onSetDayOff({
-        capsterId: pendingConflict.capsterId,
-        tanggal: pendingConflict.tanggal,
-        isLibur: pendingConflict.isLibur,
-        alasanLibur: pendingConflict.alasanLibur,
-        forceCancelConflicts: true,
-      });
-      setPendingConflict(null);
-      handleActionResult(
-        res,
+      const conflictDate = pendingConflict.tanggal;
+      const res = await handleActionResult(
+        () =>
+          onSetDayOff({
+            capsterId: pendingConflict.capsterId,
+            tanggal: conflictDate,
+            isLibur: pendingConflict.isLibur,
+            alasanLibur: pendingConflict.alasanLibur,
+            forceCancelConflicts: true,
+          }),
         `Booking terkait telah dibatalkan dan tanggal ${formatShortDateIndo(
-          pendingConflict.tanggal
+          conflictDate
         )} ditandai libur.`
       );
+      if (!res.ok) return;
+      setPendingConflict(null);
       return;
     }
 
-    const res = onSetSlotManual({
-      capsterId: pendingConflict.capsterId,
-      tanggal: pendingConflict.tanggal,
-      jam: pendingConflict.jam,
-      mode: pendingConflict.mode,
-      catatan: pendingConflict.catatan,
-      forceCancelConflict: true,
-    });
+    const conflictSlot = pendingConflict.jam;
+    const res = await handleActionResult(
+      () =>
+        onSetSlotManual({
+          capsterId: pendingConflict.capsterId,
+          tanggal: pendingConflict.tanggal,
+          jam: conflictSlot,
+          mode: pendingConflict.mode,
+          catatan: pendingConflict.catatan,
+          forceCancelConflict: true,
+        }),
+      `Booking pada slot ${conflictSlot} WIB telah dibatalkan dan status slot diperbarui.`
+    );
+    if (!res.ok) return;
     setPendingConflict(null);
     setEditingSlotJam(null);
     setSlotNoteDraft('');
-    handleActionResult(
-      res,
-      `Booking pada slot ${pendingConflict.jam} WIB telah dibatalkan dan status slot diperbarui.`
-    );
   };
 
   return (
@@ -867,9 +910,10 @@ export function CapsterPortalView({
                         <div className="flex flex-wrap gap-2.5 pt-1">
                           <button
                             type="button"
+                            disabled={actionInProgress}
                             onClick={() =>
                               handleActionResult(
-                                onCallWalkin(w.id, loggedInCapster.id),
+                                () => onCallWalkin(w.id, loggedInCapster.id),
                                 `Antrean ${w.nomorAntrean} dipanggil ke kursi cukur.`
                               )
                             }
@@ -880,9 +924,10 @@ export function CapsterPortalView({
                           </button>
                           <button
                             type="button"
+                            disabled={actionInProgress}
                             onClick={() =>
                               handleActionResult(
-                                onCancelWalkin(w.id),
+                                () => onCancelWalkin(w.id),
                                 `Antrean ${w.nomorAntrean} dibatalkan.`
                               )
                             }
@@ -959,15 +1004,17 @@ export function CapsterPortalView({
                           <div className="flex gap-2">
                             <button
                               type="button"
-                              onClick={() => {
-                                handleActionResult(
-                                  onCompleteWalkin(
-                                    w.id,
-                                    completingItem.minutes
-                                  ),
+                              disabled={actionInProgress}
+                              onClick={async () => {
+                                const res = await handleActionResult(
+                                  () =>
+                                    onCompleteWalkin(w.id, {
+                                      overrideDurationMinutes:
+                                        completingItem.minutes,
+                                    }),
                                   `Antrean ${w.nomorAntrean} selesai (${completingItem.minutes} menit).`
                                 );
-                                setCompletingItem(null);
+                                if (res.ok) setCompletingItem(null);
                               }}
                               className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold"
                             >
@@ -1099,9 +1146,10 @@ export function CapsterPortalView({
                         <div className="flex flex-wrap gap-2.5 pt-1">
                           <button
                             type="button"
+                            disabled={actionInProgress}
                             onClick={() =>
                               handleActionResult(
-                                onStartBooking(b.id),
+                                () => onStartBooking(b.id),
                                 `Booking ${b.kodeTiket} mulai diproses.`
                               )
                             }
@@ -1112,9 +1160,10 @@ export function CapsterPortalView({
                           </button>
                           <button
                             type="button"
+                            disabled={actionInProgress}
                             onClick={() =>
                               handleActionResult(
-                                onCancelBookingManual(b.id),
+                                () => onCancelBookingManual(b.id),
                                 `Booking ${b.kodeTiket} dibatalkan dan slot dibuka kembali.`
                               )
                             }
@@ -1192,15 +1241,17 @@ export function CapsterPortalView({
                           <div className="flex gap-2">
                             <button
                               type="button"
-                              onClick={() => {
-                                handleActionResult(
-                                  onCompleteBooking(
-                                    b.id,
-                                    completingItem.minutes
-                                  ),
+                              disabled={actionInProgress}
+                              onClick={async () => {
+                                const res = await handleActionResult(
+                                  () =>
+                                    onCompleteBooking(b.id, {
+                                      overrideDurationMinutes:
+                                        completingItem.minutes,
+                                    }),
                                   `Booking ${b.kodeTiket} selesai (${completingItem.minutes} menit).`
                                 );
-                                setCompletingItem(null);
+                                if (res.ok) setCompletingItem(null);
                               }}
                               className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold"
                             >
@@ -1430,7 +1481,8 @@ export function CapsterPortalView({
                 <div className="flex flex-wrap gap-2.5">
                   <button
                     type="button"
-                    onClick={handleConfirmConflictCancellation}
+                    disabled={actionInProgress}
+                    onClick={() => void handleConfirmConflictCancellation()}
                     className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold"
                   >
                     Batalkan Booking Pelanggan &amp; Terapkan
@@ -1467,7 +1519,8 @@ export function CapsterPortalView({
 
                 <button
                   type="button"
-                  onClick={() => handleToggleDayOff(false)}
+                  disabled={actionInProgress}
+                  onClick={() => void handleToggleDayOff(false)}
                   className={`min-h-[44px] px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                     editConfig.isLibur
                       ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950'
@@ -1636,8 +1689,9 @@ export function CapsterPortalView({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
+                        disabled={actionInProgress}
                         onClick={() =>
-                          handleApplySlotManual(
+                          void handleApplySlotManual(
                             editingSlotJam,
                             slotModeDraft,
                             slotNoteDraft,
@@ -1704,9 +1758,10 @@ export function CapsterPortalView({
                 />
                 <button
                   type="button"
+                  disabled={actionInProgress}
                   onClick={() =>
                     handleActionResult(
-                      onUpdateQuota(operationalDayKey, quotaInput),
+                      () => onUpdateQuota(operationalDayKey, quotaInput),
                       `Kuota walk-in harian diperbarui menjadi ${quotaInput}.`
                     )
                   }
@@ -1718,10 +1773,12 @@ export function CapsterPortalView({
 
               <button
                 type="button"
-                onClick={() => {
+                disabled={actionInProgress}
+                onClick={async () => {
                   setQuotaInput(WALKIN_DAILY_QUOTA);
-                  handleActionResult(
-                    onUpdateQuota(operationalDayKey, WALKIN_DAILY_QUOTA),
+                  await handleActionResult(
+                    () =>
+                      onUpdateQuota(operationalDayKey, WALKIN_DAILY_QUOTA),
                     `Kuota walk-in dikembalikan ke standar (${WALKIN_DAILY_QUOTA}).`
                   );
                 }}
@@ -1853,9 +1910,10 @@ export function CapsterPortalView({
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
+                            disabled={actionInProgress}
                             onClick={() =>
                               handleActionResult(
-                                onTogglePromoActive(promo.id),
+                                () => onTogglePromoActive(promo.id),
                                 promo.aktif
                                   ? `Promo "${promo.judul}" dinonaktifkan.`
                                   : `Promo "${promo.judul}" diaktifkan.`
@@ -1894,11 +1952,13 @@ export function CapsterPortalView({
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  handleActionResult(
-                                    onDeletePromo(promo.id),
+                                disabled={actionInProgress}
+                                onClick={async () => {
+                                  const res = await handleActionResult(
+                                    () => onDeletePromo(promo.id),
                                     `Promo "${promo.judul}" dihapus.`
                                   );
+                                  if (!res.ok) return;
                                   setConfirmDeletePromoId(null);
                                   if (editingPromoId === promo.id) {
                                     setEditingPromoId(null);
@@ -1972,7 +2032,7 @@ export function CapsterPortalView({
             )}
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 setPromoFormError(null);
 
@@ -1987,9 +2047,15 @@ export function CapsterPortalView({
                   berlakuSampai: promoBerlakuSampai || undefined,
                 };
 
-                const res = editingPromoId
-                  ? onUpdatePromo(editingPromoId, payload)
-                  : onCreatePromo(payload);
+                const res = await handleActionResult(
+                  () =>
+                    editingPromoId
+                      ? onUpdatePromo(editingPromoId, payload)
+                      : onCreatePromo(payload),
+                  editingPromoId
+                    ? `Promo "${promoJudul.trim()}" berhasil diperbarui.`
+                    : `Promo baru "${promoJudul.trim()}" berhasil dibuat.`
+                );
 
                 if (!res.ok) {
                   setPromoFormError(
@@ -1998,12 +2064,6 @@ export function CapsterPortalView({
                   return;
                 }
 
-                handleActionResult(
-                  res,
-                  editingPromoId
-                    ? `Promo "${promoJudul.trim()}" berhasil diperbarui.`
-                    : `Promo baru "${promoJudul.trim()}" berhasil dibuat.`
-                );
                 setEditingPromoId(null);
                 setPromoJudul('');
                 setPromoDeskripsi('');
@@ -2173,6 +2233,7 @@ export function CapsterPortalView({
 
               <button
                 type="submit"
+                disabled={actionInProgress}
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 text-sm font-semibold transition-colors"
               >
                 {editingPromoId ? 'Simpan Perubahan Promo' : 'Simpan Promo Baru'}
@@ -2204,25 +2265,25 @@ export function CapsterPortalView({
               )}
 
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
                   setProfileFormError(null);
-                  const res = onUpdateCapsterProfile({
-                    pengalaman: profPengalaman,
-                    nomorWhatsApp: profWa,
-                    instagramCapster: profIgCapster,
-                    instagramBarbershop: profIgShop,
-                  });
+                  const res = await handleActionResult(
+                    () =>
+                      onUpdateCapsterProfile({
+                        pengalaman: profPengalaman,
+                        nomorWhatsApp: profWa,
+                        instagramCapster: profIgCapster,
+                        instagramBarbershop: profIgShop,
+                      }),
+                    'Profil & About Capster berhasil diperbarui.'
+                  );
                   if (!res.ok) {
                     setProfileFormError(
                       res.message || 'Gagal memperbarui profil capster.'
                     );
                     return;
                   }
-                  handleActionResult(
-                    res,
-                    'Profil & About Capster berhasil diperbarui.'
-                  );
                 }}
                 className="space-y-4"
               >
@@ -2299,6 +2360,7 @@ export function CapsterPortalView({
 
                 <button
                   type="submit"
+                  disabled={actionInProgress}
                   className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <Save className="w-4 h-4" />
@@ -2335,7 +2397,7 @@ export function CapsterPortalView({
               )}
 
               <form
-                onSubmit={(e) => {
+                onSubmit={async (e) => {
                   e.preventDefault();
                   setCapsterPwdError(null);
                   setCapsterPwdSuccess(null);
@@ -2355,7 +2417,7 @@ export function CapsterPortalView({
                     return;
                   }
 
-                  const res = onChangeCapsterPassword({
+                  const res = await onChangeCapsterPassword({
                     currentPassword: capsterCurrPwd,
                     newPassword: capsterNewPwd,
                     confirmPassword: capsterConfirmPwd,
@@ -2372,10 +2434,6 @@ export function CapsterPortalView({
                   setCapsterNewPwd('');
                   setCapsterConfirmPwd('');
                   setCapsterPwdSuccess(
-                    'Password capster berhasil diperbarui.'
-                  );
-                  handleActionResult(
-                    res,
                     'Password capster berhasil diperbarui.'
                   );
                 }}

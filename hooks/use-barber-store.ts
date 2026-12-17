@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
 import {
   barberService,
   clearCapsterSessionId,
@@ -24,7 +23,6 @@ import {
   CapsterProfile,
   getInitialCapsterProfile,
 } from '@/lib/capster-profile';
-import { firebaseAuth, testFirestoreConnection } from '@/lib/firebase-client';
 import { getInitialSystemPromos } from '@/lib/services-catalog';
 import {
   BarberDatabaseState,
@@ -46,6 +44,79 @@ import {
 const KICKED_SESSION_MESSAGE =
   'Sesi berakhir karena akun masuk di perangkat lain';
 
+interface AuthApiUser {
+  id: string;
+  name: string;
+  email: string;
+  whatsapp: string | null;
+  capsterFavoritId?: string | null;
+  role: 'pelanggan' | 'capster';
+  createdAt: string;
+  capsterId?: string;
+}
+
+interface AuthApiResponse {
+  ok: boolean;
+  message?: string;
+  user?: AuthApiUser;
+}
+
+async function authApiRequest(
+  path: string,
+  method: 'GET' | 'POST' | 'PATCH',
+  body?: Record<string, unknown>
+): Promise<{ response: Response | null; data: AuthApiResponse }> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    return {
+      response: null,
+      data: { ok: false, message: 'Koneksi internet bermasalah. Coba lagi.' },
+    };
+  }
+
+  const bodyData: unknown = await response.json().catch(() => null);
+  if (
+    bodyData &&
+    typeof bodyData === 'object' &&
+    !Array.isArray(bodyData) &&
+    'ok' in bodyData
+  ) {
+    return { response, data: bodyData as AuthApiResponse };
+  }
+  return {
+    response,
+    data: {
+      ok: false,
+      message: `Respons server tidak valid (HTTP ${response.status}).`,
+    },
+  };
+}
+
+function authUserToCustomer(
+  user: AuthApiUser,
+  capsterFavoritId?: string
+): Customer {
+  return {
+    id: user.id,
+    nama: user.name,
+    nomorWhatsApp: user.whatsapp || '',
+    email: user.email,
+    capsterFavoritId:
+      user.capsterFavoritId !== undefined
+        ? user.capsterFavoritId || undefined
+        : capsterFavoritId,
+    dibuatPada: Date.parse(user.createdAt),
+    totalKunjungan: 0,
+  };
+}
+
 export function useBarberStore() {
   const [hydrated, setHydrated] = useState(false);
   const [authReady, setAuthReady] = useState(false);
@@ -58,8 +129,8 @@ export function useBarberStore() {
   const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [firestoreInSync, setFirestoreInSync] = useState(false);
-  const [firestoreHasError, setFirestoreHasError] = useState(false);
+  const [stateLoaded, setStateLoaded] = useState(false);
+  const [stateHasError, setStateHasError] = useState(false);
   const [lastSyncedFormatted, setLastSyncedFormatted] = useState<string>(() =>
     formatTimeWibHHMM(Date.now())
   );
@@ -96,6 +167,7 @@ export function useBarberStore() {
 
   const isOffline = !browserOnline;
   const isOfflineRef = useRef(isOffline);
+  const stateRequestRef = useRef(false);
   useEffect(() => {
     isOfflineRef.current = isOffline;
   }, [isOffline]);
@@ -112,6 +184,40 @@ export function useBarberStore() {
     }
   }, []);
 
+  const refreshNeonState = useCallback(async () => {
+    if (isOfflineRef.current || stateRequestRef.current) return;
+    stateRequestRef.current = true;
+    try {
+      const result = await barberService.fetchRealtimeState();
+      if (!result.ok || !result.data) {
+        setStateHasError(true);
+        setPublicReady(true);
+        return;
+      }
+      const { publicState, customers: nextCustomers, privateWalkins: nextWalkins, privateBookings: nextBookings } = result.data;
+      setOperationalConfig(publicState.operationalConfig);
+      setQuotas(publicState.quotas);
+      setPublicWalkins(publicState.walkinQueue);
+      setPublicBookings(publicState.bookings);
+      setSchedules(publicState.schedules);
+      setPromos(publicState.promos.length ? publicState.promos : getInitialSystemPromos());
+      setCapsterProfile(publicState.capsterProfile);
+      setCustomers(nextCustomers);
+      setPrivateWalkins(nextWalkins);
+      setPrivateBookings(nextBookings);
+      setStateHasError(false);
+      setStateLoaded(true);
+      setPublicReady(true);
+      setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+    } catch (error) {
+      console.error('[state] Neon state refresh failed:', error);
+      setStateHasError(true);
+      setPublicReady(true);
+    } finally {
+      stateRequestRef.current = false;
+    }
+  }, []);
+
   const handleCapsterSessionKicked = useCallback(async (message?: string) => {
     const noticeText = message || KICKED_SESSION_MESSAGE;
     clearCapsterSessionId();
@@ -119,7 +225,10 @@ export function useBarberStore() {
     setCapsterSessionNotice(noticeText);
     setLoggedInCapsterId(null);
     setSessionRole((prev) => (prev === 'capster' ? null : prev));
-    await signOut(firebaseAuth).catch(() => {});
+    const { response } = await authApiRequest('/api/auth/logout', 'POST', {});
+    if (!response?.ok) {
+      console.error('[auth/session] Failed to clear the app session cookie.');
+    }
   }, []);
 
   const clearCapsterSessionNotice = useCallback(() => {
@@ -127,194 +236,98 @@ export function useBarberStore() {
     setCapsterSessionNotice(null);
   }, []);
 
-  // 1. Mount: cleanup legacy localStorage, test Firestore, clock tick & sync, browser online/offline listeners
+  // Initial data load, polling, clock sync, and browser connectivity.
   useEffect(() => {
     clearLegacyBrowserStorage();
-    void testFirestoreConnection();
-
-    const initialSyncTimer = window.setTimeout(() => {
-      setBrowserOnline(
-        typeof navigator !== 'undefined' ? navigator.onLine : true
-      );
-      void syncServerClock();
-    }, 0);
+    void Promise.resolve().then(() =>
+      Promise.all([syncServerClock(), refreshNeonState()])
+    );
 
     const handleOnline = () => {
       setBrowserOnline(true);
-      setFirestoreHasError(false);
+      setStateHasError(false);
+      void refreshNeonState();
       void syncServerClock();
     };
-    const handleOffline = () => {
-      setBrowserOnline(false);
-      setFirestoreInSync(false);
-    };
+    const handleOffline = () => setBrowserOnline(false);
     const handleVisibility = () => {
-      if (
-        typeof document !== 'undefined' &&
-        document.visibilityState === 'visible' &&
-        !isOfflineRef.current
-      ) {
+      if (document.visibilityState === 'visible' && !isOfflineRef.current) {
+        void refreshNeonState();
         void syncServerClock();
       }
     };
-
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     document.addEventListener('visibilitychange', handleVisibility);
-
-    const clockInterval = window.setInterval(() => {
+    const stateTimer = window.setInterval(() => {
+      if (!isOfflineRef.current) void refreshNeonState();
+    }, 7000);
+    const clockTimer = window.setInterval(() => {
       setNowMs(Date.now() + offsetRef.current);
     }, 1000);
-
-    const serverTimeInterval = window.setInterval(() => {
-      if (!isOfflineRef.current) {
-        void syncServerClock();
-      }
+    const serverTimeTimer = window.setInterval(() => {
+      if (!isOfflineRef.current) void syncServerClock();
     }, 60_000);
 
     return () => {
-      window.clearTimeout(initialSyncTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.clearInterval(clockInterval);
-      window.clearInterval(serverTimeInterval);
+      window.clearInterval(stateTimer);
+      window.clearInterval(clockTimer);
+      window.clearInterval(serverTimeTimer);
     };
-  }, [syncServerClock]);
+  }, [refreshNeonState, syncServerClock]);
 
-  // 2. Public Firestore Realtime Listeners
-  useEffect(() => {
-    const seenMask = {
-      quotas: false,
-      walkins: false,
-      bookings: false,
-    };
-    const markPublicPart = () => {
-      if (seenMask.quotas && seenMask.walkins && seenMask.bookings) {
-        setPublicReady(true);
-      }
-    };
-
-    const unsub = barberService.subscribePublicRealtimeState({
-      onOperationalConfig: (cfg) => {
-        setOperationalConfig(cfg);
-      },
-      onQuotas: (next) => {
-        setQuotas(next);
-        seenMask.quotas = true;
-        markPublicPart();
-      },
-      onPublicWalkins: (items) => {
-        setPublicWalkins(items);
-        seenMask.walkins = true;
-        markPublicPart();
-      },
-      onPublicBookings: (items) => {
-        setPublicBookings(items);
-        seenMask.bookings = true;
-        markPublicPart();
-      },
-      onSchedules: (next) => {
-        setSchedules(next);
-      },
-      onPromos: (next) => {
-        setPromos(next);
-      },
-      onCapsterProfile: (next) => {
-        setCapsterProfile(next);
-      },
-      onSyncMeta: (meta) => {
-        if (!meta.fromCache) {
-          setFirestoreHasError(false);
-          setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
-        }
-      },
-      onSnapshotsInSync: () => {
-        setPublicReady(true);
-        if (!isOfflineRef.current) {
-          setFirestoreInSync(true);
-          setFirestoreHasError(false);
-          setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
-        }
-      },
-      onError: () => {
-        setFirestoreHasError(true);
-        setPublicReady(true);
-      },
-    });
-
-    // Safety timeout agar skeleton tidak menggantung jika offline / cache kosong
-    const fallbackTimer = window.setTimeout(() => {
-      setPublicReady(true);
-    }, 2500);
-
-    return () => {
-      window.clearTimeout(fallbackTimer);
-      unsub();
-    };
-  }, []);
-
-  // 3. Firebase Auth Listener + Capster Single-Device Validation
+  // Restore the signed Neon session and validate the capster's device session.
   useEffect(() => {
     let active = true;
-    const unsubAuth = onAuthStateChanged(firebaseAuth, async (user) => {
-      if (!active) return;
-      if (!user) {
-        setAuthUid(null);
-        setSessionRole(null);
-        setLoggedInCapsterId(null);
-        setCustomers([]);
-        setPrivateWalkins([]);
-        setPrivateBookings([]);
-        setAuthReady(true);
-        return;
-      }
-
+    const restoreSession = async () => {
       try {
-        const tokenRes = await user.getIdTokenResult();
+        const { response, data } = await authApiRequest('/api/auth/me', 'GET');
         if (!active) return;
-
-        if (tokenRes.claims?.role === 'capster') {
-          const existingSessId = getExistingCapsterSessionId();
-          if (!existingSessId) {
-            await handleCapsterSessionKicked(KICKED_SESSION_MESSAGE);
-            if (active) setAuthReady(true);
-            return;
-          }
-          const sessCheck = await barberService.ensureCapsterSession();
+        if (response?.status === 401) {
+          setAuthUid(null);
+          setSessionRole(null);
+          setLoggedInCapsterId(null);
+          setCustomers([]);
+          return;
+        }
+        if (!response?.ok || !data.ok || !data.user) {
+          throw new Error(data.message || 'Gagal memulihkan sesi aplikasi.');
+        }
+        const user = data.user;
+        if (user.role === 'capster') {
+          const session = await barberService.ensureCapsterSession();
           if (!active) return;
-          if (!sessCheck.ok && (sessCheck.errorCode === 'SESSION_CONFLICT' || sessCheck.errorCode === 'UNAUTHORIZED')) {
-            await handleCapsterSessionKicked(KICKED_SESSION_MESSAGE);
-            if (active) setAuthReady(true);
+          if (!session.ok) {
+            await handleCapsterSessionKicked(session.message);
             return;
           }
-          setAuthUid(user.uid);
+          setAuthUid(user.id);
           setSessionRole('capster');
-          setLoggedInCapsterId('hasan');
-          setAuthReady(true);
+          setLoggedInCapsterId(user.capsterId || 'hasan');
         } else {
-          setAuthUid(user.uid);
+          setAuthUid(user.id);
           setSessionRole('pelanggan');
           setLoggedInCapsterId(null);
-          setAuthReady(true);
+          setCustomers([authUserToCustomer(user)]);
         }
-      } catch {
-        if (!active) return;
-        setAuthUid(user.uid);
-        setSessionRole('pelanggan');
-        setLoggedInCapsterId(null);
-        setAuthReady(true);
+      } catch (error) {
+        if (active) {
+          console.error('[auth/session] Session restore failed:', error);
+          setAuthUid(null);
+          setSessionRole(null);
+          setLoggedInCapsterId(null);
+          setCustomers([]);
+        }
+      } finally {
+        if (active) setAuthReady(true);
       }
-    });
-
-    const authFallback = window.setTimeout(() => {
-      if (active) setAuthReady(true);
-    }, 2500);
-
+    };
+    void restoreSession();
     return () => {
       active = false;
-      window.clearTimeout(authFallback);
-      unsubAuth();
     };
   }, [handleCapsterSessionKicked]);
 
@@ -328,25 +341,7 @@ export function useBarberStore() {
     }
   }, [authReady, publicReady, hydrated]);
 
-  // 5. Private Firestore Realtime Listeners (Customer own data OR Capster all operational data)
-  useEffect(() => {
-    if (!sessionRole || !authUid) return;
-    const unsubPrivate = barberService.subscribePrivateRealtimeState({
-      role: sessionRole,
-      uid: authUid,
-      onCustomers: (list) => setCustomers(list),
-      onPrivateWalkins: (list) => setPrivateWalkins(list),
-      onPrivateBookings: (list) => setPrivateBookings(list),
-      onError: () => {
-        setFirestoreHasError(true);
-      },
-    });
-    return () => {
-      unsubPrivate();
-    };
-  }, [sessionRole, authUid]);
-
-  // 6. Capster 30-second Single-Device Heartbeat
+  // Capster 30-second Single-Device Heartbeat
   useEffect(() => {
     if (sessionRole !== 'capster') return;
 
@@ -425,11 +420,11 @@ export function useBarberStore() {
 
   const connectionStatus: ConnectionStatus = useMemo(() => {
     if (isOffline) return 'offline';
-    if (!publicReady || firestoreHasError || !firestoreInSync) {
+    if (!publicReady || stateHasError || !stateLoaded) {
       return 'menghubungkan';
     }
     return 'terhubung';
-  }, [isOffline, publicReady, firestoreHasError, firestoreInSync]);
+  }, [isOffline, publicReady, stateHasError, stateLoaded]);
 
   const shopStatus = useMemo(() => getShopOperationalStatus(nowMs), [nowMs]);
   const todayStr = shopStatus.todayStr;
@@ -504,9 +499,9 @@ export function useBarberStore() {
 
   const refreshFromStore = useCallback(async () => {
     if (isOfflineRef.current) return;
-    await syncServerClock();
+    await Promise.all([syncServerClock(), refreshNeonState()]);
     setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
-  }, [syncServerClock]);
+  }, [refreshNeonState, syncServerClock]);
 
   // =========================================================================
   // CUSTOMER AUTH & MUTATIONS (ASYNC)
@@ -515,37 +510,65 @@ export function useBarberStore() {
   const registerCustomer = useCallback(
     async (params: {
       nama: string;
-      nomorWhatsApp: string;
+      nomorWhatsApp?: string;
       email: string;
       password: string;
+      konfirmasiPassword: string;
       capsterFavoritId?: string;
     }) => {
-      const res = await barberService.registerCustomer(params);
-      if (res.ok && res.data) {
-        setAuthUid(res.data.customer.id);
-        setSessionRole('pelanggan');
-        setLoggedInCapsterId(null);
-        setCustomers([res.data.customer]);
-        setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      const { response, data } = await authApiRequest(
+        '/api/auth/register',
+        'POST',
+        params
+      );
+      if (!response?.ok || !data.ok || !data.user) {
+        return {
+          ok: false,
+          errorCode: 'VALIDATION_ERROR' as const,
+          message: data.message || 'Pendaftaran gagal. Coba lagi.',
+        };
       }
-      return res;
+
+      const customer = authUserToCustomer(
+        data.user,
+        params.capsterFavoritId
+      );
+      setAuthUid(customer.id);
+      setSessionRole('pelanggan');
+      setLoggedInCapsterId(null);
+      setCustomers([customer]);
+      void refreshNeonState();
+      setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      return { ok: true, data: { customer } };
     },
-    []
+    [refreshNeonState]
   );
 
   const loginCustomer = useCallback(
     async (email: string, password: string) => {
-      const res = await barberService.loginCustomer(email, password);
-      if (res.ok && res.data) {
-        setAuthUid(res.data.customer.id);
-        setSessionRole('pelanggan');
-        setLoggedInCapsterId(null);
-        setCustomers([res.data.customer]);
-        setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      const { response, data } = await authApiRequest('/api/auth/login', 'POST', {
+        email,
+        password,
+        role: 'pelanggan',
+      });
+      if (!response?.ok || !data.ok || !data.user) {
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED' as const,
+          message: data.message || 'Email atau password salah.',
+        };
       }
-      return res;
+
+      const customer = authUserToCustomer(data.user);
+      setAuthUid(customer.id);
+      setSessionRole('pelanggan');
+      setLoggedInCapsterId(null);
+      setCustomers([customer]);
+      void refreshNeonState();
+      setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      return { ok: true, data: { customer } };
     },
-    []
+    [refreshNeonState]
   );
 
   const logoutCustomer = useCallback(async () => {
@@ -560,25 +583,36 @@ export function useBarberStore() {
   const updateCustomerProfile = useCallback(
     async (params: {
       nama: string;
-      email?: string;
+      email: string;
       capsterFavoritId?: string;
       currentPassword?: string;
       newPassword?: string;
+      konfirmasiPassword?: string;
     }) => {
-      const res = await barberService.updateCustomerProfile(params);
-      if (res.ok && res.data) {
-        setCustomers((prev) =>
-          prev.some((c) => c.id === res.data!.customer.id)
-            ? prev.map((c) =>
-                c.id === res.data!.customer.id ? res.data!.customer : c
-              )
-            : [res.data!.customer]
-        );
-        setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      const { response, data } = await authApiRequest(
+        '/api/auth/profile',
+        'PATCH',
+        params
+      );
+      if (!response?.ok || !data.ok || !data.user) {
+        return {
+          ok: false,
+          errorCode: 'VALIDATION_ERROR' as const,
+          message: data.message || 'Gagal menyimpan perubahan profil.',
+        };
       }
-      return res;
+
+      const customer = authUserToCustomer(data.user);
+      setCustomers((prev) =>
+        prev.some((c) => c.id === customer.id)
+          ? prev.map((c) => (c.id === customer.id ? customer : c))
+          : [customer]
+      );
+      void refreshNeonState();
+      setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
+      return { ok: true, data: { customer } };
     },
-    []
+    [refreshNeonState]
   );
 
   const deleteCustomerAccount = useCallback(async () => {
@@ -607,20 +641,22 @@ export function useBarberStore() {
         capsterId: params.capsterId,
       });
       if (res.ok) {
+        void refreshNeonState();
         setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
       }
       return res;
     },
-    []
+    [refreshNeonState]
   );
 
   const cancelCustomerWalkin = useCallback(async (walkinId: string) => {
     const res = await barberService.cancelCustomerWalkin(walkinId);
     if (res.ok) {
+      void refreshNeonState();
       setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
     }
     return res;
-  }, []);
+  }, [refreshNeonState]);
 
   const createBooking = useCallback(
     async (params: {
@@ -645,11 +681,12 @@ export function useBarberStore() {
         selectedServices: params.selectedServices,
       });
       if (res.ok) {
+        void refreshNeonState();
         setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
       }
       return res;
     },
-    []
+    [refreshNeonState]
   );
 
   const rescheduleBooking = useCallback(
@@ -668,20 +705,22 @@ export function useBarberStore() {
       }
       const res = await barberService.rescheduleBooking(params);
       if (res.ok) {
+        void refreshNeonState();
         setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
       }
       return res;
     },
-    []
+    [refreshNeonState]
   );
 
   const cancelCustomerBooking = useCallback(async (bookingId: string) => {
     const res = await barberService.cancelCustomerBooking(bookingId);
     if (res.ok) {
+      void refreshNeonState();
       setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
     }
     return res;
-  }, []);
+  }, [refreshNeonState]);
 
   // =========================================================================
   // CAPSTER AUTH & DASHBOARD ACTIONS (ASYNC + SINGLE-DEVICE GUARD)
@@ -695,26 +734,44 @@ export function useBarberStore() {
       if (!res.ok && res.errorCode === 'SESSION_CONFLICT') {
         await handleCapsterSessionKicked(res.message || KICKED_SESSION_MESSAGE);
       } else if (res.ok) {
+        void refreshNeonState();
         setLastSyncedFormatted(formatTimeWibHHMM(Date.now() + offsetRef.current));
       }
       return res;
     },
-    [handleCapsterSessionKicked]
+    [handleCapsterSessionKicked, refreshNeonState]
   );
 
   const loginCapster = useCallback(
-    async (username: string, password: string): Promise<ServiceResult<Capster>> => {
-      const res = await barberService.loginCapster(username, password);
-      if (res.ok && res.data) {
-        clearCapsterSessionNoticeStorage();
-        setCapsterSessionNotice(null);
-        setAuthUid(firebaseAuth.currentUser?.uid || 'hasan');
-        setSessionRole('capster');
-        setLoggedInCapsterId(res.data.id);
+    async (email: string, password: string): Promise<ServiceResult<Capster>> => {
+      const { response, data } = await authApiRequest('/api/auth/login', 'POST', {
+        email,
+        password,
+        role: 'capster',
+      });
+      if (!response?.ok || !data.ok || !data.user) {
+        return {
+          ok: false,
+          errorCode: 'UNAUTHORIZED',
+          message: data.message || 'Email atau password salah.',
+        };
       }
-      return res;
+
+      const sessionResult = await barberService.startCapsterSession();
+      if (!sessionResult.ok || !sessionResult.data) {
+        await authApiRequest('/api/auth/logout', 'POST', {});
+        return sessionResult;
+      }
+
+      clearCapsterSessionNoticeStorage();
+      setCapsterSessionNotice(null);
+      setAuthUid(data.user.id);
+      setSessionRole('capster');
+      setLoggedInCapsterId(sessionResult.data.id);
+      void refreshNeonState();
+      return sessionResult;
     },
-    []
+    [refreshNeonState]
   );
 
   const logoutCapster = useCallback(async () => {
@@ -869,7 +926,20 @@ export function useBarberStore() {
       currentPassword: string;
       newPassword: string;
       confirmPassword: string;
-    }) => barberService.changeCapsterPassword(params),
+    }) =>
+      authApiRequest('/api/auth/profile', 'PATCH', {
+        currentPassword: params.currentPassword,
+        newPassword: params.newPassword,
+        konfirmasiPassword: params.confirmPassword,
+      }).then(({ response, data }) =>
+        response?.ok && data.ok
+          ? { ok: true }
+          : {
+              ok: false,
+              errorCode: 'VALIDATION_ERROR' as const,
+              message: data.message || 'Gagal mengubah password capster.',
+            }
+      ),
     []
   );
 

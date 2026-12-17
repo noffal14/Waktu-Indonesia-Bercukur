@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { runDailyReset } from '@/lib/server/barber-mutations';
-import { verifyCronSecret } from '@/lib/server/firebase-admin';
+import { runDailyReset } from '@/lib/server/neon-mutations';
+import { verifyCronSecret } from '@/lib/server/cron-auth';
 
 export const dynamic = 'force-dynamic';
 

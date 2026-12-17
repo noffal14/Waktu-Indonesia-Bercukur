@@ -69,7 +69,7 @@ export function LoginPageShell() {
   }
 
   // Form Capster state
-  const [capsterUsername, setCapsterUsername] = useState('');
+  const [capsterEmail, setCapsterEmail] = useState('');
   const [capsterPassword, setCapsterPassword] = useState('');
   const [showCapsterPassword, setShowCapsterPassword] = useState(false);
   const [capsterError, setCapsterError] = useState<string | null>(null);
@@ -115,13 +115,13 @@ export function LoginPageShell() {
     router,
   ]);
 
-  const handleCapsterSubmit = (e: React.FormEvent) => {
+  const handleCapsterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCapsterError(null);
 
-    const res = store.loginCapster(capsterUsername, capsterPassword);
+    const res = await store.loginCapster(capsterEmail, capsterPassword);
     if (!res.ok) {
-      setCapsterError(res.message || 'Username atau password salah.');
+      setCapsterError(res.message || 'Email atau password salah.');
       return;
     }
 
@@ -277,19 +277,19 @@ export function LoginPageShell() {
 
                     <div>
                       <label
-                        htmlFor="capster-login-username"
+                        htmlFor="capster-login-email"
                         className="block text-sm font-medium text-stone-200 mb-1.5"
                       >
-                        Username
+                        Email
                       </label>
                       <input
-                        id="capster-login-username"
-                        type="text"
-                        autoComplete="username"
+                        id="capster-login-email"
+                        type="email"
+                        autoComplete="email"
                         required
-                        value={capsterUsername}
-                        onChange={(e) => setCapsterUsername(e.target.value)}
-                        placeholder="Masukkan username capster"
+                        value={capsterEmail}
+                        onChange={(e) => setCapsterEmail(e.target.value)}
+                        placeholder="nama@email.com"
                         className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm focus:outline-none focus:border-amber-400"
                       />
                     </div>
