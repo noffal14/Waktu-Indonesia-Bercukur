@@ -48,6 +48,7 @@ interface AuthApiUser {
   id: string;
   name: string;
   email: string;
+  username?: string | null;
   whatsapp: string | null;
   capsterFavoritId?: string | null;
   role: 'pelanggan' | 'capster';
@@ -743,9 +744,9 @@ export function useBarberStore() {
   );
 
   const loginCapster = useCallback(
-    async (email: string, password: string): Promise<ServiceResult<Capster>> => {
+    async (username: string, password: string): Promise<ServiceResult<Capster>> => {
       const { response, data } = await authApiRequest('/api/auth/login', 'POST', {
-        email,
+        username,
         password,
         role: 'capster',
       });
@@ -753,7 +754,7 @@ export function useBarberStore() {
         return {
           ok: false,
           errorCode: 'UNAUTHORIZED',
-          message: data.message || 'Email atau password salah.',
+          message: data.message || 'Username atau password salah.',
         };
       }
 
@@ -921,26 +922,30 @@ export function useBarberStore() {
     [runGuardedCapsterCall]
   );
 
-  const changeCapsterPassword = useCallback(
-    (params: {
+  const updateCapsterCredentials = useCallback(
+    async (params: {
+      username: string;
       currentPassword: string;
       newPassword: string;
       confirmPassword: string;
-    }) =>
-      authApiRequest('/api/auth/profile', 'PATCH', {
+    }) => {
+      const { response, data } = await authApiRequest('/api/auth/profile', 'PATCH', {
+        username: params.username,
         currentPassword: params.currentPassword,
         newPassword: params.newPassword,
         konfirmasiPassword: params.confirmPassword,
-      }).then(({ response, data }) =>
-        response?.ok && data.ok
-          ? { ok: true }
-          : {
-              ok: false,
-              errorCode: 'VALIDATION_ERROR' as const,
-              message: data.message || 'Gagal mengubah password capster.',
-            }
-      ),
-    []
+      });
+      if (response?.ok && data.ok) {
+        await refreshNeonState();
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        errorCode: 'VALIDATION_ERROR' as const,
+        message: data.message || 'Gagal memperbarui login capster.',
+      };
+    },
+    [refreshNeonState]
   );
 
   const fetchCapsterSpreadsheet = useCallback(
@@ -1014,7 +1019,7 @@ export function useBarberStore() {
     togglePromoActive,
     deletePromo,
     updateCapsterProfile,
-    changeCapsterPassword,
+    updateCapsterCredentials,
     fetchCapsterSpreadsheet,
     retryCapsterSpreadsheetSync,
   };

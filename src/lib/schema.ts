@@ -51,6 +51,7 @@ export const users = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     name: text('name').notNull(),
     email: text('email').notNull().unique(),
+    username: text('username'),
     passwordHash: text('password_hash').notNull(),
     whatsapp: text('whatsapp'),
     favoriteCapsterId: text('favorite_capster_id'),
@@ -61,6 +62,7 @@ export const users = pgTable(
   },
   (table) => [
     check('users_email_lowercase_check', sql`${table.email} = lower(${table.email})`),
+    uniqueIndex('users_username_unique').on(sql`lower(${table.username})`),
   ]
 );
 

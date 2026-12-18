@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { compare, hash } from 'bcryptjs';
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   clearLoginAttempts,
@@ -21,34 +21,48 @@ import {
 export const dynamic = 'force-dynamic';
 
 const dummyPasswordHash = hash(randomBytes(32).toString('hex'), 12);
-const INVALID_CREDENTIALS = 'Email atau password salah.';
+const INVALID_CUSTOMER_CREDENTIALS = 'Email atau password salah.';
+const INVALID_CAPSTER_CREDENTIALS = 'Username atau password salah.';
 
 export async function POST(request: NextRequest) {
   const body: unknown = await request.json().catch(() => null);
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json(
-      { ok: false, message: INVALID_CREDENTIALS },
+      { ok: false, message: INVALID_CUSTOMER_CREDENTIALS },
       { status: 401 }
     );
   }
 
   const payload = body as Record<string, unknown>;
-  const email =
-    typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
-  const password =
-    typeof payload.password === 'string' ? payload.password : '';
   const requestedRole = payload.role;
   const role =
     requestedRole === 'capster' || requestedRole === 'pelanggan'
       ? requestedRole
       : 'pelanggan';
+  const invalidCredentials =
+    role === 'capster'
+      ? INVALID_CAPSTER_CREDENTIALS
+      : INVALID_CUSTOMER_CREDENTIALS;
+  const email =
+    typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  const username =
+    typeof payload.username === 'string'
+      ? payload.username.trim().toLowerCase()
+      : '';
+  const password =
+    typeof payload.password === 'string' ? payload.password : '';
   const validRole =
     requestedRole === undefined ||
     requestedRole === 'capster' ||
     requestedRole === 'pelanggan';
   const validEmail =
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 160;
-  const rateLimitKeys = getLoginRateLimitKeys(email, getRequestIp(request));
+  const rateLimitIdentifier = role === 'capster' ? username : email;
+  const rateLimitKeys = getLoginRateLimitKeys(
+    rateLimitIdentifier,
+    getRequestIp(request),
+    role === 'capster' ? 'username' : 'email'
+  );
 
   try {
     if (await isLoginRateLimited(rateLimitKeys)) {
@@ -61,13 +75,25 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const [user] = validEmail
-      ? await db
-          .select()
-          .from(users)
-          .where(eq(users.email, email))
-          .limit(1)
-      : [];
+    let user: typeof users.$inferSelect | undefined;
+    if (role === 'capster' && username.length <= 30) {
+      [user] = await db
+        .select()
+        .from(users)
+        .where(
+          and(
+            eq(users.role, 'capster'),
+            sql`lower(${users.username}) = ${username}`
+          )
+        )
+        .limit(1);
+    } else if (role === 'pelanggan' && validEmail) {
+      [user] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+    }
     const hashToCompare = user?.passwordHash || (await dummyPasswordHash);
     const passwordMatches = await compare(password || ' ', hashToCompare);
     let capsterId: string | undefined;
@@ -90,7 +116,7 @@ export async function POST(request: NextRequest) {
     ) {
       await recordFailedLogin(rateLimitKeys);
       return NextResponse.json(
-        { ok: false, message: INVALID_CREDENTIALS },
+        { ok: false, message: invalidCredentials },
         { status: 401 }
       );
     }

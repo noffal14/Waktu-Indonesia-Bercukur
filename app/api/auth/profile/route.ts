@@ -7,9 +7,38 @@ import {
   toPublicAuthUser,
 } from '@/src/lib/auth-api';
 import { db } from '@/src/lib/db';
-import { users } from '@/src/lib/schema';
+import { capsters, users } from '@/src/lib/schema';
+import {
+  AUTH_SESSION_COOKIE,
+  createAppSession,
+  getAuthCookieOptions,
+} from '@/src/lib/session';
 
 export const dynamic = 'force-dynamic';
+
+function isUsernameUniqueViolation(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (
+      'constraint' in current &&
+      (current.constraint === 'users_username_unique' ||
+        current.constraint === 'capsters_username_key')
+    ) {
+      return true;
+    }
+    if (
+      'message' in current &&
+      typeof current.message === 'string' &&
+      current.message.includes('users_username_unique')
+    ) {
+      return true;
+    }
+    current = 'cause' in current ? current.cause : undefined;
+  }
+  return false;
+}
 
 export async function PATCH(request: NextRequest) {
   const body: unknown = await request.json().catch(() => null);
@@ -36,6 +65,10 @@ export async function PATCH(request: NextRequest) {
       typeof payload.email === 'string'
         ? payload.email.trim().toLowerCase()
         : user.email;
+    const username =
+      typeof payload.username === 'string'
+        ? payload.username.trim().toLowerCase()
+        : user.username || '';
     const currentPassword =
       typeof payload.currentPassword === 'string'
         ? payload.currentPassword
@@ -47,6 +80,10 @@ export async function PATCH(request: NextRequest) {
         ? payload.konfirmasiPassword
         : '';
     const emailChanged = email !== user.email;
+    const usernameChanged =
+      user.role === 'capster' &&
+      typeof payload.username === 'string' &&
+      username !== user.username;
 
     if (user.role === 'pelanggan' && (name.length < 3 || name.length > 120)) {
       return NextResponse.json(
@@ -60,6 +97,20 @@ export async function PATCH(request: NextRequest) {
     ) {
       return NextResponse.json(
         { ok: false, message: 'Format email tidak valid.' },
+        { status: 400 }
+      );
+    }
+    if (
+      user.role === 'capster' &&
+      typeof payload.username === 'string' &&
+      !/^[a-z0-9._]{3,30}$/.test(username)
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          message:
+            'Username harus 3–30 karakter dan hanya boleh berisi huruf kecil, angka, titik, dan underscore.',
+        },
         { status: 400 }
       );
     }
@@ -78,7 +129,7 @@ export async function PATCH(request: NextRequest) {
       }
     }
 
-    if (emailChanged || newPassword) {
+    if (emailChanged || usernameChanged || newPassword) {
       const [storedUser] = await db
         .select({ passwordHash: users.passwordHash })
         .from(users)
@@ -101,36 +152,67 @@ export async function PATCH(request: NextRequest) {
       typeof payload.capsterFavoritId === 'string'
         ? payload.capsterFavoritId.trim() || null
         : user.favoriteCapsterId;
-    const [updatedUser] = await db
-      .update(users)
-      .set({
-        ...(user.role === 'pelanggan'
-          ? { name, email, favoriteCapsterId }
-          : {}),
-        ...(passwordHash ? { passwordHash } : {}),
-      })
-      .where(eq(users.id, user.id))
-      .returning({
-        id: users.id,
-        name: users.name,
-        email: users.email,
-        whatsapp: users.whatsapp,
-        favoriteCapsterId: users.favoriteCapsterId,
-        role: users.role,
-        createdAt: users.createdAt,
-      });
+    const updateValues = {
+      ...(user.role === 'pelanggan'
+        ? { name, email, favoriteCapsterId }
+        : {}),
+      ...(usernameChanged ? { username } : {}),
+      ...(passwordHash ? { passwordHash } : {}),
+    };
+    const updatedUser = Object.keys(updateValues).length
+      ? await db.transaction(async (tx) => {
+          const [updated] = await tx
+            .update(users)
+            .set(updateValues)
+            .where(eq(users.id, user.id))
+            .returning({
+              id: users.id,
+              name: users.name,
+              email: users.email,
+              username: users.username,
+              whatsapp: users.whatsapp,
+              favoriteCapsterId: users.favoriteCapsterId,
+              role: users.role,
+              createdAt: users.createdAt,
+            });
+          if (usernameChanged && user.capsterId) {
+            await tx
+              .update(capsters)
+              .set({ username })
+              .where(eq(capsters.id, user.capsterId));
+          }
+          return updated;
+        })
+      : user;
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       ok: true,
       user: toPublicAuthUser({
         ...updatedUser,
         ...(user.capsterId ? { capsterId: user.capsterId } : {}),
       }),
     });
+    if (user.role === 'capster' && (usernameChanged || passwordHash)) {
+      response.cookies.set(
+        AUTH_SESSION_COOKIE,
+        await createAppSession({
+          userId: user.id,
+          role: 'capster',
+          capsterId: user.capsterId,
+        }),
+        getAuthCookieOptions()
+      );
+    }
+    return response;
   } catch (error) {
     if (isUniqueViolation(error)) {
       return NextResponse.json(
-        { ok: false, message: 'Email sudah terdaftar. Silakan login.' },
+        {
+          ok: false,
+          message: isUsernameUniqueViolation(error)
+            ? 'Username sudah dipakai.'
+            : 'Email sudah terdaftar. Silakan login.',
+        },
         { status: 409 }
       );
     }

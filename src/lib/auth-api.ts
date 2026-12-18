@@ -11,6 +11,7 @@ export interface AuthUser {
   id: string;
   name: string;
   email: string;
+  username?: string | null;
   whatsapp: string | null;
   favoriteCapsterId: string | null;
   role: 'pelanggan' | 'capster';
@@ -35,6 +36,7 @@ export async function getCurrentUser(request: Request): Promise<AuthUser | null>
       id: users.id,
       name: users.name,
       email: users.email,
+      username: users.username,
       whatsapp: users.whatsapp,
       favoriteCapsterId: users.favoriteCapsterId,
       role: users.role,
@@ -59,7 +61,7 @@ export async function getCurrentUser(request: Request): Promise<AuthUser | null>
 
 export const getRequestUser = getCurrentUser;
 
-function hashRateLimitKey(type: 'email' | 'ip', value: string): string {
+function hashRateLimitKey(type: 'email' | 'username' | 'ip', value: string): string {
   const secret = process.env.AUTH_SECRET;
   if (!secret || new TextEncoder().encode(secret).length < 32) {
     throw new Error('AUTH_SECRET harus diatur dan memiliki minimal 32 byte.');
@@ -67,9 +69,13 @@ function hashRateLimitKey(type: 'email' | 'ip', value: string): string {
   return createHmac('sha256', secret).update(`${type}:${value}`).digest('hex');
 }
 
-export function getLoginRateLimitKeys(email: string, ip: string): string[] {
+export function getLoginRateLimitKeys(
+  identifier: string,
+  ip: string,
+  identifierType: 'email' | 'username' = 'email'
+): string[] {
   return [
-    hashRateLimitKey('email', email),
+    hashRateLimitKey(identifierType, identifier),
     hashRateLimitKey('ip', ip || 'unknown'),
   ];
 }
@@ -133,12 +139,14 @@ export function getRequestIp(request: Request): string {
 }
 
 export function isUniqueViolation(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === '23505'
-  );
+  const seen = new Set<object>();
+  let current = error;
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if ('code' in current && current.code === '23505') return true;
+    current = 'cause' in current ? current.cause : undefined;
+  }
+  return false;
 }
 
 export function toPublicAuthUser(user: AuthUser) {
@@ -146,6 +154,7 @@ export function toPublicAuthUser(user: AuthUser) {
     id: user.id,
     name: user.name,
     email: user.email,
+    ...(user.username ? { username: user.username } : {}),
     whatsapp: user.whatsapp,
     capsterFavoritId: user.favoriteCapsterId,
     role: user.role,

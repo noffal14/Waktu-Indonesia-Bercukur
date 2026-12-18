@@ -69,7 +69,7 @@ export function LoginPageShell() {
   }
 
   // Form Capster state
-  const [capsterEmail, setCapsterEmail] = useState('');
+  const [capsterUsername, setCapsterUsername] = useState('');
   const [capsterPassword, setCapsterPassword] = useState('');
   const [showCapsterPassword, setShowCapsterPassword] = useState(false);
   const [capsterError, setCapsterError] = useState<string | null>(null);
@@ -119,9 +119,9 @@ export function LoginPageShell() {
     e.preventDefault();
     setCapsterError(null);
 
-    const res = await store.loginCapster(capsterEmail, capsterPassword);
+    const res = await store.loginCapster(capsterUsername, capsterPassword);
     if (!res.ok) {
-      setCapsterError(res.message || 'Email atau password salah.');
+      setCapsterError(res.message || 'Username atau password salah.');
       return;
     }
 
@@ -277,19 +277,19 @@ export function LoginPageShell() {
 
                     <div>
                       <label
-                        htmlFor="capster-login-email"
+                        htmlFor="capster-login-username"
                         className="block text-sm font-medium text-stone-200 mb-1.5"
                       >
-                        Email
+                        Username
                       </label>
                       <input
-                        id="capster-login-email"
-                        type="email"
-                        autoComplete="email"
+                        id="capster-login-username"
+                        type="text"
+                        autoComplete="username"
                         required
-                        value={capsterEmail}
-                        onChange={(e) => setCapsterEmail(e.target.value)}
-                        placeholder="nama@email.com"
+                        value={capsterUsername}
+                        onChange={(e) => setCapsterUsername(e.target.value)}
+                        placeholder="username"
                         className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 placeholder:text-zinc-500 text-sm focus:outline-none focus:border-amber-400"
                       />
                     </div>

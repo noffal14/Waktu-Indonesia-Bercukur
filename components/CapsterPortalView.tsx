@@ -155,7 +155,8 @@ interface CapsterPortalViewProps {
     instagramCapster: string;
     instagramBarbershop: string;
   }) => Promise<ServiceResult<void>>;
-  onChangeCapsterPassword: (params: {
+  onUpdateCapsterCredentials: (params: {
+    username: string;
     currentPassword: string;
     newPassword: string;
     confirmPassword: string;
@@ -214,7 +215,7 @@ export function CapsterPortalView({
   onTogglePromoActive,
   onDeletePromo,
   onUpdateCapsterProfile,
-  onChangeCapsterPassword,
+  onUpdateCapsterCredentials,
 }: CapsterPortalViewProps) {
   const actionInProgressRef = useRef(false);
   const [actionInProgress, setActionInProgress] = useState(false);
@@ -281,6 +282,9 @@ export function CapsterPortalView({
 
   // "Ganti Password Capster" state
   const [capsterCurrPwd, setCapsterCurrPwd] = useState('');
+  const [capsterUsername, setCapsterUsername] = useState(
+    loggedInCapster?.username || ''
+  );
   const [capsterNewPwd, setCapsterNewPwd] = useState('');
   const [capsterConfirmPwd, setCapsterConfirmPwd] = useState('');
   const [showCapCurrPwd, setShowCapCurrPwd] = useState(false);
@@ -2369,17 +2373,17 @@ export function CapsterPortalView({
               </form>
             </section>
 
-            {/* GANTI PASSWORD AKUN CAPSTER */}
+            {/* PERBARUI LOGIN AKUN CAPSTER */}
             <section className="p-5 sm:p-6 rounded-2xl bg-[#131317] border border-zinc-800/90 space-y-4">
               <div className="border-b border-zinc-800 pb-3 flex items-center gap-2.5">
                 <KeyRound className="w-5 h-5 text-amber-400 shrink-0" />
                 <div>
                   <h2 className="font-display text-lg font-semibold text-stone-100">
-                    Ganti Password
+                    Username & Password Login
                   </h2>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Perbarui password login capster ({loggedInCapster.username}
-                    ) untuk keamanan akun Anda.
+                    Perbarui username atau password login capster (
+                    {loggedInCapster.username}) untuk keamanan akun Anda.
                   </p>
                 </div>
               </div>
@@ -2402,22 +2406,45 @@ export function CapsterPortalView({
                   setCapsterPwdError(null);
                   setCapsterPwdSuccess(null);
 
-                  if (!capsterCurrPwd) {
+                  const normalizedUsername = capsterUsername
+                    .trim()
+                    .toLowerCase();
+                  const usernameChanged =
+                    normalizedUsername !== loggedInCapster.username;
+                  const passwordChanged = Boolean(capsterNewPwd);
+
+                  if (!usernameChanged && !passwordChanged) {
+                    setCapsterPwdError(
+                      'Masukkan username atau password baru yang ingin diubah.'
+                    );
+                    return;
+                  }
+                  if (
+                    usernameChanged &&
+                    !/^[a-z0-9._]{3,30}$/.test(normalizedUsername)
+                  ) {
+                    setCapsterPwdError(
+                      'Username harus 3–30 karakter dan hanya boleh berisi huruf kecil, angka, titik, dan underscore.'
+                    );
+                    return;
+                  }
+                  if ((usernameChanged || passwordChanged) && !capsterCurrPwd) {
                     setCapsterPwdError('Password saat ini wajib diisi.');
                     return;
                   }
-                  if (capsterNewPwd.length < 6) {
+                  if (passwordChanged && capsterNewPwd.length < 6) {
                     setCapsterPwdError(
                       'Password baru wajib minimal 6 karakter.'
                     );
                     return;
                   }
-                  if (capsterNewPwd !== capsterConfirmPwd) {
+                  if (passwordChanged && capsterNewPwd !== capsterConfirmPwd) {
                     setCapsterPwdError('Konfirmasi password baru tidak sama.');
                     return;
                   }
 
-                  const res = await onChangeCapsterPassword({
+                  const res = await onUpdateCapsterCredentials({
+                    username: normalizedUsername,
                     currentPassword: capsterCurrPwd,
                     newPassword: capsterNewPwd,
                     confirmPassword: capsterConfirmPwd,
@@ -2425,20 +2452,38 @@ export function CapsterPortalView({
 
                   if (!res.ok) {
                     setCapsterPwdError(
-                      res.message || 'Gagal mengganti password capster.'
+                      res.message || 'Gagal memperbarui login capster.'
                     );
                     return;
                   }
 
+                  setCapsterUsername(normalizedUsername);
                   setCapsterCurrPwd('');
                   setCapsterNewPwd('');
                   setCapsterConfirmPwd('');
                   setCapsterPwdSuccess(
-                    'Password capster berhasil diperbarui.'
+                    'Username/password capster berhasil diperbarui.'
                   );
                 }}
                 className="space-y-3.5"
               >
+                <div>
+                  <label
+                    htmlFor="capster-username"
+                    className="block text-xs font-medium text-zinc-300 mb-1.5"
+                  >
+                    Username
+                  </label>
+                  <input
+                    id="capster-username"
+                    type="text"
+                    autoComplete="username"
+                    value={capsterUsername}
+                    onChange={(e) => setCapsterUsername(e.target.value)}
+                    placeholder="username"
+                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-stone-100 text-sm focus:outline-none focus:border-amber-400"
+                  />
+                </div>
                 <div>
                   <label
                     htmlFor="capster-curr-pwd"
@@ -2552,7 +2597,7 @@ export function CapsterPortalView({
                   className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-stone-100 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <KeyRound className="w-4 h-4 text-amber-400" />
-                  <span>Simpan Password Baru</span>
+                  <span>Simpan Perubahan Login</span>
                 </button>
               </form>
             </section>

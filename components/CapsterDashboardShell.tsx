@@ -116,7 +116,7 @@ export function CapsterDashboardShell() {
           onTogglePromoActive={store.togglePromoActive}
           onDeletePromo={store.deletePromo}
           onUpdateCapsterProfile={store.updateCapsterProfile}
-          onChangeCapsterPassword={store.changeCapsterPassword}
+          onUpdateCapsterCredentials={store.updateCapsterCredentials}
         />
       </main>
     </div>
